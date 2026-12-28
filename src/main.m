@@ -52,7 +52,7 @@ static NSArray *parseEvents(const char *json) {
     BOOL _inputInterrupted;
     atomic_bool _fileCancelled;
     NSWindow *_settingsWindow;
-    NSButton *_pasteCheck, *_hudCheck, *_loginCheck;
+    NSButton *_pasteCheck, *_hudCheck, *_loginCheck, *_autoStopCheck;
     NSPopUpButton *_hotkeyPopup, *_threadsPopup, *_audioPopup, *_heightPopup, *_languagePopup;
     NSTextField *_permissionsLabel, *_settingsStatus, *_permissionGuide;
     NSTimer *_permissionTimer;
@@ -70,7 +70,8 @@ static NSArray *parseEvents(const char *json) {
     EventHotKeyRef _hotkey;
     EventHandlerRef _handler;
     NSInteger _state; // main queue: 0 idle, 1 preparing, 2 recording, 3 finishing
-    NSUInteger _generation, _workerGeneration;
+    NSUInteger _generation, _workerGeneration, _speechRevision;
+    BOOL _workerAutoStop;
 }
 - (void)toggle:(id)sender;
 @end
@@ -309,6 +310,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
         _pasteCheck=[self check:@"Автоматически вставлять распознанный текст" frame:NSMakeRect(24,572,512,24) view:v];
         _hudCheck=[self check:@"Показывать окно диктовки и расшифровку" frame:NSMakeRect(24,543,512,24) view:v];
         _loginCheck=[self check:@"Запускать при входе в систему" frame:NSMakeRect(24,514,512,24) view:v];
+        _autoStopCheck=[self check:@"Автостоп после завершения фразы" frame:NSMakeRect(24,487,510,24) view:v];
         [self label:@"Горячая клавиша" frame:NSMakeRect(24,468,210,22) view:v];
         _hotkeyPopup=[self popup:[self hotkeyNames] frame:NSMakeRect(244,464,288,30) view:v];
         [self label:@"Микрофон" frame:NSMakeRect(24,425,210,22) view:v];
@@ -333,6 +335,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
         _permissionGuide.textColor=NSColor.secondaryLabelColor;
         [v addSubview:_permissionGuide];
     }
+    _autoStopCheck.state=[_prefs boolForKey:@"AutoStop"] ? NSControlStateValueOn : NSControlStateValueOff;
     _pasteCheck.state=[_prefs boolForKey:@"AutoPaste"]?NSControlStateValueOn:NSControlStateValueOff;
     _hudCheck.state=[_prefs boolForKey:@"ShowHUD"]?NSControlStateValueOn:NSControlStateValueOff;
     [_hotkeyPopup selectItemAtIndex:_hotkeyChoice];
@@ -361,6 +364,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
 - (void)saveSettings:(id)sender {
     if (_state) { _settingsStatus.stringValue=@"Завершите запись перед изменением настроек."; return; }
     _settingsStatus.stringValue=@"Настройки сохранены.";
+    [_prefs setBool:_autoStopCheck.state==NSControlStateValueOn forKey:@"AutoStop"];
     [_prefs setBool:_pasteCheck.state==NSControlStateValueOn forKey:@"AutoPaste"];
     [_prefs setBool:_hudCheck.state==NSControlStateValueOn forKey:@"ShowHUD"];
     [_prefs setInteger:_threadsPopup.selectedItem.title.integerValue forKey:@"Threads"];
@@ -649,7 +653,10 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     NSString *language = [_language copy];
     uint32_t threads = (uint32_t)MAX(1, MIN(8, [_prefs integerForKey:@"Threads"]));
     NSUInteger generation = _generation;
+    BOOL autoStop = [_prefs boolForKey:@"AutoStop"];
     dispatch_async(_worker, ^{
+        self->_workerAutoStop = autoStop;
+        self->_speechRevision++;
         self->_workerGeneration = generation;
         char err[512] = {0};
         [self loadModel:err length:sizeof(err)];
@@ -751,7 +758,18 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
         } else if ([kind isEqualToString:@"replace"]) {
             [_committed setString:joinWords(event[@"words"])]; _draft = @"";
         } else if ([kind isEqualToString:@"partial"]) {
-            NSMutableString *p = [joinWords(event[@"open"]) mutableCopy]; appendText(p, joinWords(event[@"tail"])); _draft = p;
+            NSMutableString *p = [joinWords(event[@"open"]) mutableCopy]; appendText(p, joinWords(event[@"tail"]));
+            if (![p isEqualToString:_draft]) _speechRevision++;
+            _draft = p;
+        } else if ([kind isEqualToString:@"eou"] && [event[@"p"] doubleValue] > 0.5 && _workerAutoStop) {
+            NSUInteger revision = ++_speechRevision;
+            NSUInteger generation = _workerGeneration;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), _worker, ^{
+                if (self->_speechRevision != revision || self->_workerGeneration != generation) return;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (self->_state == 2 && self->_generation == generation) [self stop];
+                });
+            });
         }
     }
 }
