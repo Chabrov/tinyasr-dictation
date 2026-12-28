@@ -416,7 +416,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     });
 }
 - (void)updateStatusIcon:(NSInteger)s {
-    NSString *symbol = s == 2 ? @"mic.fill" : (s == 0 ? @"waveform" : @"ellipsis");
+    NSString *symbol = s == 2 ? @"mic.fill" : (s == 0 || s == 4 ? @"waveform" : @"ellipsis");
     NSImage *image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:@"TinyASR Dictation"];
     if (image) {
         image = [image imageWithSymbolConfiguration:
@@ -425,7 +425,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
         _item.button.image = image;
         _item.button.imagePosition = NSImageLeft;
     }
-    _item.button.title = s == 0 ? @"ASR" : (s == 2 ? @"REC" : @"…");
+    _item.button.title = s == 0 ? @"ASR" : (s == 2 ? @"REC" : (s == 4 ? @"TXT" : @"…"));
 }
 - (void)state:(NSInteger)s {
     _state = s;
