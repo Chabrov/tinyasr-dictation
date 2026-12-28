@@ -1,0 +1,16 @@
+.DS_Store
+build/
+dist/
+*.app
+*.app.backup-*
+*.dmg
+*.tzf
+*.onnx
+*.a
+*.p12
+*.pfx
+*.key
+*.pem
+*.cer
+signing-identity.txt
+.env

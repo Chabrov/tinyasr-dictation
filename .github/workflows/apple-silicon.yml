@@ -1,0 +1,38 @@
+name: Проверка Apple Silicon
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Проверить архитектуру
+        run: test "$(uname -m)" = arm64
+      - name: Подготовить TinyASR
+        run: |
+          git init "$RUNNER_TEMP/tinyasr"
+          git -C "$RUNNER_TEMP/tinyasr" remote add origin https://github.com/dkaraush/tinyasr.git
+          git -C "$RUNNER_TEMP/tinyasr" fetch --depth 1 origin 39021c5372df3d311c9968583c60331e03ab097b
+          git -C "$RUNNER_TEMP/tinyasr" checkout --detach FETCH_HEAD
+      - name: Проверить модели на ARM
+        env:
+          TINYASR_ROOT: ${{ runner.temp }}/tinyasr
+        run: bash scripts/test-model.sh
+      - name: Проверить подсказку разрешений
+        env:
+          TINYASR_ROOT: ${{ runner.temp }}/tinyasr
+        run: bash scripts/test-permission-guide.sh
+      - name: Собрать универсальный образ
+        env:
+          TINYASR_ROOT: ${{ runner.temp }}/tinyasr
+          TINYASR_OUTPUT: ${{ runner.temp }}/dist
+          TINYASR_ARCH: universal
+        run: |
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          bash scripts/package-dmg.sh

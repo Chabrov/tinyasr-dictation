@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>TinyASRDictation</string>
+<key>CFBundleIdentifier</key><string>local.tinyasr.dictation</string>
+<key>CFBundleName</key><string>TinyASR Dictation</string>
+<key>CFBundleDisplayName</key><string>TinyASR Dictation</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>7</string>
+<key>CFBundleShortVersionString</key><string>0.5.0</string>
+<key>CFBundleIconFile</key><string>TinyASR.icns</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>LSUIElement</key><true/>
+<key>NSMicrophoneUsageDescription</key><string>Распознавание вашей речи локально на Mac.</string>
+<key>NSHighResolutionCapable</key><true/>
+</dict></plist>

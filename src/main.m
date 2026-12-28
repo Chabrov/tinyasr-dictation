@@ -1,0 +1,685 @@
+#import <Cocoa/Cocoa.h>
+#import <AVFoundation/AVFoundation.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <Carbon/Carbon.h>
+#import <QuartzCore/QuartzCore.h>
+#import <CoreAudio/CoreAudio.h>
+#import <AudioUnit/AudioUnit.h>
+#import <ServiceManagement/ServiceManagement.h>
+#include <stdbool.h>
+#include <math.h>
+#include <string.h>
+#include "tinyasr.h"
+
+static NSString *joinWords(NSArray *words) {
+    NSMutableString *s = [NSMutableString string];
+    for (id item in words) {
+        if (![item isKindOfClass:NSDictionary.class]) continue;
+        NSString *word = item[@"text"];
+        if (![word isKindOfClass:NSString.class] || !word.length) continue;
+        if (s.length && ![item[@"join"] boolValue]) [s appendString:@" "];
+        [s appendString:word];
+    }
+    return s;
+}
+static void appendText(NSMutableString *dst, NSString *s) {
+    if (!s.length) return;
+    if (dst.length) [dst appendString:@" "];
+    [dst appendString:s];
+}
+static NSArray *parseEvents(const char *json) {
+    if (!json) return @[];
+    id value = [NSJSONSerialization JSONObjectWithData:
+        [NSData dataWithBytes:json length:strlen(json)] options:0 error:NULL];
+    return [value isKindOfClass:NSArray.class] ? value : @[];
+}
+
+@interface Dictation : NSObject <NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate> {
+    NSStatusItem *_item;
+    NSMenuItem *_toggleItem, *_languageItem, *_resultItem;
+    NSPanel *_hud;
+    NSTextField *_heading;
+    NSView *_body;
+    NSScrollView *_scroll;
+    NSTextView *_preview;
+    NSMenuItem *_permissionItem, *_settingsItem;
+    NSWindow *_settingsWindow;
+    NSButton *_pasteCheck, *_hudCheck, *_loginCheck;
+    NSPopUpButton *_hotkeyPopup, *_threadsPopup, *_audioPopup, *_heightPopup, *_languagePopup;
+    NSTextField *_permissionsLabel, *_settingsStatus, *_permissionGuide;
+    NSTimer *_permissionTimer;
+    NSUserDefaults *_prefs;
+    NSInteger _hotkeyChoice;
+    AVAudioEngine *_engine;
+    AVAudioConverter *_converter;
+    AVAudioFormat *_inputFormat, *_outputFormat;
+    dispatch_queue_t _worker;
+    tinyasr_models *_model;
+    tinyasr_session *_session;
+    NSMutableString *_committed;
+    NSString *_draft, *_language, *_last;
+    NSRunningApplication *_target, *_lastExternalApp;
+    EventHotKeyRef _hotkey;
+    EventHandlerRef _handler;
+    NSInteger _state; // main queue: 0 idle, 1 preparing, 2 recording, 3 finishing
+    NSUInteger _generation, _workerGeneration;
+}
+- (void)toggle:(id)sender;
+@end
+
+static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *data) {
+    (void)next; (void)event;
+    Dictation *app = (__bridge Dictation *)data;
+    dispatch_async(dispatch_get_main_queue(), ^{ [app toggle:nil]; });
+    return noErr;
+}
+
+@implementation Dictation
+- (void)applicationDidFinishLaunching:(NSNotification *)note {
+    (void)note;
+    _worker = dispatch_queue_create("local.tinyasr.recognition", DISPATCH_QUEUE_SERIAL);
+    _prefs = NSUserDefaults.standardUserDefaults;
+    [_prefs registerDefaults:@{@"Language":@"ru", @"AutoPaste":@YES, @"ShowHUD":@YES,
+        @"Threads":@4, @"Hotkey":@0, @"HUDHeight":@320, @"InputUID":@""}];
+    _language = [_prefs stringForKey:@"Language"] ?: @"ru";
+    if (![@[@"ru",@"en",@"uk"] containsObject:_language]) _language = @"ru";
+    _hotkeyChoice = MAX(0,MIN(3,[_prefs integerForKey:@"Hotkey"]));
+    _last = @"";
+    _item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+    [self updateStatusIcon:0];
+    _item.button.toolTip = [@"TinyASR Dictation · " stringByAppendingString:[self hotkeyName]];
+    NSMenu *menu = [[NSMenu alloc] init];
+    _toggleItem = [menu addItemWithTitle:@"Начать диктовку (⌥ Space)" action:@selector(toggle:) keyEquivalent:@""];
+    _toggleItem.target = self;
+    _resultItem = [menu addItemWithTitle:@"Готов к записи" action:nil keyEquivalent:@""];
+    [menu addItem:NSMenuItem.separatorItem];
+    _languageItem = [menu addItemWithTitle:@"Язык: русский" action:nil keyEquivalent:@""];
+    NSMenu *languages = [[NSMenu alloc] init];
+    NSArray *names = @[@"Русский", @"English", @"Українська"];
+    NSArray *codes = @[@"ru", @"en", @"uk"];
+    for (NSUInteger i=0; i<names.count; i++) {
+        NSMenuItem *entry = [languages addItemWithTitle:names[i] action:@selector(changeLanguage:) keyEquivalent:@""];
+        entry.target = self; entry.representedObject = codes[i];
+        entry.state = ([codes[i] isEqualToString:_language] ? NSControlStateValueOn : NSControlStateValueOff);
+        if (entry.state == NSControlStateValueOn) _languageItem.title = [@"Язык: " stringByAppendingString:entry.title];
+    }
+    _languageItem.submenu = languages;
+    NSMenuItem *copy = [menu addItemWithTitle:@"Скопировать последний текст" action:@selector(copyLast:) keyEquivalent:@""];
+    copy.target = self;
+    _permissionItem = [menu addItemWithTitle:@"Разрешить автоматическую вставку…" action:@selector(requestAccessibility:) keyEquivalent:@""];
+    _permissionItem.target = self;
+    [self updatePermission];
+    [menu addItem:NSMenuItem.separatorItem];
+    _settingsItem = [menu addItemWithTitle:@"Настройки…" action:@selector(openSettings:) keyEquivalent:@","];
+    _settingsItem.target = self;
+    NSMenuItem *quit = [menu addItemWithTitle:@"Выйти" action:@selector(quit:) keyEquivalent:@"q"];
+    quit.target = self;
+    menu.autoenablesItems = NO;
+    menu.delegate = self;
+    _item.menu = menu;
+
+    _hud = [[NSPanel alloc] initWithContentRect:NSMakeRect(0,0,490,132)
+        styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
+        backing:NSBackingStoreBuffered defer:NO];
+    _hud.opaque = NO;
+    _hud.backgroundColor = NSColor.clearColor;
+    _hud.hasShadow = YES;
+    _hud.level = NSFloatingWindowLevel;
+    _hud.ignoresMouseEvents = NO;
+    _hud.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces|NSWindowCollectionBehaviorFullScreenAuxiliary;
+    _body = [[NSView alloc] initWithFrame:NSMakeRect(0,0,490,132)];
+    _body.wantsLayer = YES;
+    _body.layer.backgroundColor = [NSColor colorWithRed:0.09 green:0.11 blue:0.13 alpha:0.97].CGColor;
+    _body.layer.cornerRadius = 19;
+    _heading = [NSTextField labelWithString:@""];
+    _heading.font = [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
+    _heading.textColor = [NSColor colorWithRed:0.42 green:0.91 blue:0.68 alpha:1];
+    _heading.frame = NSMakeRect(20,93,450,24);
+    _scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(20,16,450,65)];
+    _scroll.drawsBackground = NO;
+    _scroll.borderType = NSNoBorder;
+    _scroll.hasVerticalScroller = YES;
+    _scroll.hasHorizontalScroller = NO;
+    _scroll.autohidesScrollers = YES;
+    _scroll.scrollerStyle = NSScrollerStyleOverlay;
+    _preview = [[NSTextView alloc] initWithFrame:NSMakeRect(0,0,436,65)];
+    _preview.editable = NO;
+    _preview.selectable = YES;
+    _preview.richText = NO;
+    _preview.drawsBackground = NO;
+    _preview.font = [NSFont systemFontOfSize:15];
+    _preview.textColor = NSColor.whiteColor;
+    _preview.horizontallyResizable = NO;
+    _preview.verticallyResizable = YES;
+    _preview.textContainerInset = NSMakeSize(0,0);
+    _preview.textContainer.lineFragmentPadding = 0;
+    _preview.textContainer.widthTracksTextView = YES;
+    _preview.textContainer.heightTracksTextView = NO;
+    _preview.textContainer.containerSize = NSMakeSize(436,CGFLOAT_MAX);
+    _preview.maxSize = NSMakeSize(436,CGFLOAT_MAX);
+    _scroll.documentView = _preview;
+    [_body addSubview:_heading]; [_body addSubview:_scroll]; _hud.contentView = _body;
+
+    NSRunningApplication *initial = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (initial && initial.processIdentifier != NSProcessInfo.processInfo.processIdentifier) _lastExternalApp = initial;
+    [[NSWorkspace sharedWorkspace].notificationCenter addObserver:self
+        selector:@selector(activeAppChanged:) name:NSWorkspaceDidActivateApplicationNotification object:nil];
+
+    EventTypeSpec spec = {kEventClassKeyboard, kEventHotKeyPressed};
+    OSStatus install = InstallApplicationEventHandler(hotkeyHandler, 1, &spec,
+        (__bridge void *)self, &_handler);
+    if (install != noErr || ![self registerHotkey:_hotkeyChoice])
+        _resultItem.title = @"Горячая клавиша занята — используйте меню";
+    [self state:0];
+}
+
+- (NSArray *)hotkeyNames { return @[@"⌥ Space", @"⌃ Space", @"⌃⌥ Space", @"⌥ D"]; }
+- (NSString *)hotkeyName { return [self hotkeyNames][MAX(0, MIN(3,_hotkeyChoice))]; }
+- (BOOL)registerHotkey:(NSInteger)choice {
+    if (!_handler || choice < 0 || choice > 3) return NO;
+    UInt32 keys[] = {kVK_Space,kVK_Space,kVK_Space,kVK_ANSI_D};
+    UInt32 modifiers[] = {optionKey,controlKey,controlKey|optionKey,optionKey};
+    // Register the replacement before releasing the current one.
+    if (_hotkey && choice == _hotkeyChoice) return YES;
+    EventHotKeyID ident = {'TASR',(UInt32)(choice+1)};
+    EventHotKeyRef newKey = NULL;
+    if (RegisterEventHotKey(keys[choice], modifiers[choice], ident,
+        GetApplicationEventTarget(), 0, &newKey) != noErr) return NO;
+    if (_hotkey) UnregisterEventHotKey(_hotkey);
+    _hotkey = newKey; _hotkeyChoice = choice;
+    _item.button.toolTip = [@"TinyASR Dictation · " stringByAppendingString:[self hotkeyName]];
+    return YES;
+}
+- (void)menuWillOpen:(NSMenu *)menu { [self updatePermission]; }
+- (NSArray<NSDictionary *> *)inputDevices {
+    AudioObjectPropertyAddress addr = {kAudioHardwarePropertyDevices,kAudioObjectPropertyScopeGlobal,kAudioObjectPropertyElementMain};
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject,&addr,0,NULL,&size)!=noErr || !size) return @[];
+    NSMutableData *ids = [NSMutableData dataWithLength:size];
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject,&addr,0,NULL,&size,ids.mutableBytes)!=noErr) return @[];
+    AudioDeviceID *devices = ids.mutableBytes;
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSUInteger i=0;i<size/sizeof(AudioDeviceID);i++) {
+        AudioDeviceID d=devices[i];
+        AudioObjectPropertyAddress streams={kAudioDevicePropertyStreamConfiguration,kAudioDevicePropertyScopeInput,kAudioObjectPropertyElementMain};
+        UInt32 bytes=0;
+        if (AudioObjectGetPropertyDataSize(d,&streams,0,NULL,&bytes)!=noErr || !bytes) continue;
+        NSMutableData *raw=[NSMutableData dataWithLength:bytes];
+        if (AudioObjectGetPropertyData(d,&streams,0,NULL,&bytes,raw.mutableBytes)!=noErr) continue;
+        AudioBufferList *list=raw.mutableBytes;
+        UInt32 channels=0;
+        for (UInt32 j=0;j<list->mNumberBuffers;j++) channels+=list->mBuffers[j].mNumberChannels;
+        if (!channels) continue;
+        AudioObjectPropertyAddress uidAddr={kAudioDevicePropertyDeviceUID,kAudioObjectPropertyScopeGlobal,kAudioObjectPropertyElementMain};
+        AudioObjectPropertyAddress nameAddr={kAudioObjectPropertyName,kAudioObjectPropertyScopeGlobal,kAudioObjectPropertyElementMain};
+        CFStringRef uid=NULL,name=NULL; UInt32 n=sizeof(CFStringRef);
+        if (AudioObjectGetPropertyData(d,&uidAddr,0,NULL,&n,&uid)!=noErr || !uid) continue;
+        n=sizeof(CFStringRef);
+        AudioObjectGetPropertyData(d,&nameAddr,0,NULL,&n,&name);
+        NSString *u=CFBridgingRelease(uid);
+        NSString *label=name?CFBridgingRelease(name):@"Микрофон";
+        [out addObject:@{@"uid":u,@"name":label,@"id":@(d)}];
+    }
+    return out;
+}
+- (AudioDeviceID)deviceForUID:(NSString *)uid {
+    for (NSDictionary *item in [self inputDevices]) if ([item[@"uid"] isEqualToString:uid]) return [item[@"id"] unsignedIntValue];
+    return kAudioObjectUnknown;
+}
+- (NSTextField *)label:(NSString *)title frame:(NSRect)f view:(NSView *)view {
+    NSTextField *label=[NSTextField labelWithString:title]; label.frame=f; [view addSubview:label]; return label;
+}
+- (NSPopUpButton *)popup:(NSArray *)titles frame:(NSRect)f view:(NSView *)view {
+    NSPopUpButton *p=[[NSPopUpButton alloc] initWithFrame:f pullsDown:NO];
+    [p addItemsWithTitles:titles]; p.target=self; p.action=@selector(saveSettings:); [view addSubview:p]; return p;
+}
+- (NSButton *)check:(NSString *)title frame:(NSRect)f view:(NSView *)view {
+    NSButton *b=[NSButton checkboxWithTitle:title target:self action:@selector(saveSettings:)];
+    b.frame=f; [view addSubview:b]; return b;
+}
+- (void)refreshPermissionsLabel {
+    if (!_permissionsLabel) return;
+    BOOL mic=[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio]==AVAuthorizationStatusAuthorized;
+    BOOL trusted=AXIsProcessTrusted();
+    NSString *status=[NSString stringWithFormat:@"Микрофон: %@   ·   Автовставка: %@",mic?@"разрешён":@"нет доступа",trusted?@"разрешена":@"нет доступа"];
+    if (![_permissionsLabel.stringValue isEqualToString:status]) _permissionsLabel.stringValue=status;
+    NSString *guide=trusted
+        ? @"Доступ к автовставке разрешён. Проверьте диктовку в текстовом поле."
+        : @"Для автовставки нужен универсальный доступ.\n1. Нажмите «Открыть универсальный доступ…».\n2. Включите TinyASR Dictation в системных настройках. Если его нет, добавьте кнопкой «+» из «Программ».\n3. Вернитесь сюда. Статус обновится автоматически.";
+    if (_permissionGuide && ![_permissionGuide.stringValue isEqualToString:guide]) _permissionGuide.stringValue=guide;
+}
+- (void)stopPermissionMonitoring {
+    [_permissionTimer invalidate];
+    _permissionTimer=nil;
+}
+- (void)startPermissionMonitoring {
+    [self stopPermissionMonitoring];
+    __weak typeof(self) weakSelf=self;
+    _permissionTimer=[NSTimer timerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
+        (void)timer;
+        [weakSelf refreshPermissionsLabel];
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:_permissionTimer forMode:NSRunLoopCommonModes];
+}
+- (void)windowWillClose:(NSNotification *)notification {
+    if (notification.object==_settingsWindow) [self stopPermissionMonitoring];
+}
+- (void)openAccessibilitySettings:(id)sender {
+    (void)sender;
+    NSURL *url=[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"];
+    if (![[NSWorkspace sharedWorkspace] openURL:url])
+        _settingsStatus.stringValue=@"Откройте «Системные настройки → Конфиденциальность и безопасность → Универсальный доступ».";
+}
+- (void)refreshSettings:(id)sender {
+    [self updatePermission]; [self refreshPermissionsLabel];
+    SMAppServiceStatus login=SMAppService.mainAppService.status;
+    _loginCheck.state=(login==SMAppServiceStatusEnabled || login==SMAppServiceStatusRequiresApproval)?NSControlStateValueOn:NSControlStateValueOff;
+    if (login==SMAppServiceStatusRequiresApproval) _settingsStatus.stringValue=@"Подтвердите автозапуск в системных настройках.";
+}
+- (void)openSettings:(id)sender {
+    if (_state) return;
+    if (!_settingsWindow) {
+        _settingsWindow=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,560,650)
+            styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
+        _settingsWindow.title=@"TinyASR Dictation — Настройки";
+        _settingsWindow.delegate=self;
+        _settingsWindow.releasedWhenClosed=NO; [_settingsWindow center];
+        NSView *v=_settingsWindow.contentView;
+        NSTextField *heading=[self label:@"Основные настройки" frame:NSMakeRect(24,607,510,28) view:v];
+        heading.font=[NSFont systemFontOfSize:19 weight:NSFontWeightSemibold];
+        _pasteCheck=[self check:@"Автоматически вставлять распознанный текст" frame:NSMakeRect(24,572,512,24) view:v];
+        _hudCheck=[self check:@"Показывать окно диктовки и расшифровку" frame:NSMakeRect(24,543,512,24) view:v];
+        _loginCheck=[self check:@"Запускать при входе в систему" frame:NSMakeRect(24,514,512,24) view:v];
+        [self label:@"Горячая клавиша" frame:NSMakeRect(24,468,210,22) view:v];
+        _hotkeyPopup=[self popup:[self hotkeyNames] frame:NSMakeRect(244,464,288,30) view:v];
+        [self label:@"Микрофон" frame:NSMakeRect(24,425,210,22) view:v];
+        _audioPopup=[self popup:@[] frame:NSMakeRect(244,421,288,30) view:v];
+        [self label:@"Язык распознавания" frame:NSMakeRect(24,382,210,22) view:v];
+        _languagePopup=[self popup:@[@"Русский",@"English",@"Українська"] frame:NSMakeRect(244,378,288,30) view:v];
+        [self label:@"Потоки распознавания" frame:NSMakeRect(24,339,210,22) view:v];
+        _threadsPopup=[self popup:@[@"1",@"2",@"4",@"6",@"8"] frame:NSMakeRect(244,335,288,30) view:v];
+        [self label:@"Максимальная высота окна" frame:NSMakeRect(24,296,215,22) view:v];
+        _heightPopup=[self popup:@[@"200",@"320",@"480"] frame:NSMakeRect(244,292,288,30) view:v];
+        _permissionsLabel=[self label:@"" frame:NSMakeRect(24,245,515,22) view:v];
+        _permissionsLabel.font=[NSFont systemFontOfSize:12];
+        NSButton *access=[NSButton buttonWithTitle:@"Открыть универсальный доступ…" target:self action:@selector(openAccessibilitySettings:)];
+        access.frame=NSMakeRect(24,210,260,29); [v addSubview:access];
+        NSButton *refresh=[NSButton buttonWithTitle:@"Обновить статус" target:self action:@selector(refreshSettings:)];
+        refresh.frame=NSMakeRect(292,210,200,29); [v addSubview:refresh];
+        _settingsStatus=[NSTextField wrappingLabelWithString:@"Настройки сохраняются автоматически."];
+        _settingsStatus.frame=NSMakeRect(24,139,512,24); _settingsStatus.textColor=NSColor.secondaryLabelColor; [v addSubview:_settingsStatus];
+        _permissionGuide=[NSTextField wrappingLabelWithString:@""];
+        _permissionGuide.frame=NSMakeRect(24,14,512,116);
+        _permissionGuide.font=[NSFont systemFontOfSize:12];
+        _permissionGuide.textColor=NSColor.secondaryLabelColor;
+        [v addSubview:_permissionGuide];
+    }
+    _pasteCheck.state=[_prefs boolForKey:@"AutoPaste"]?NSControlStateValueOn:NSControlStateValueOff;
+    _hudCheck.state=[_prefs boolForKey:@"ShowHUD"]?NSControlStateValueOn:NSControlStateValueOff;
+    [_hotkeyPopup selectItemAtIndex:_hotkeyChoice];
+    for (NSUInteger i=0; i<_languageItem.submenu.itemArray.count; i++) {
+        if ([_languageItem.submenu.itemArray[i].representedObject isEqual:_language])
+            [_languagePopup selectItemAtIndex:(NSInteger)i];
+    }
+    [_threadsPopup selectItemWithTitle:[NSString stringWithFormat:@"%ld",(long)[_prefs integerForKey:@"Threads"]]];
+    [_heightPopup selectItemWithTitle:[NSString stringWithFormat:@"%ld",(long)[_prefs integerForKey:@"HUDHeight"]]];
+    [_audioPopup removeAllItems]; [_audioPopup addItemWithTitle:@"Системный по умолчанию"];
+    [_audioPopup itemAtIndex:_audioPopup.numberOfItems-1].representedObject=@"";
+    NSString *selected=[_prefs stringForKey:@"InputUID"]?:@"";
+    for (NSDictionary *device in [self inputDevices]) {
+        [_audioPopup addItemWithTitle:device[@"name"]];
+        [_audioPopup itemAtIndex:_audioPopup.numberOfItems-1].representedObject=device[@"uid"];
+        if ([selected isEqualToString:device[@"uid"]]) [_audioPopup selectItem:[_audioPopup itemAtIndex:_audioPopup.numberOfItems-1]];
+    }
+    if (selected.length && ![_audioPopup.selectedItem.representedObject isEqualToString:selected]) {
+        [_audioPopup addItemWithTitle:@"Ранее выбранный микрофон (недоступен)"];
+        [_audioPopup itemAtIndex:_audioPopup.numberOfItems-1].representedObject=selected; [_audioPopup selectItem:[_audioPopup itemAtIndex:_audioPopup.numberOfItems-1]];
+    }
+    [self refreshSettings:nil];
+    [NSApp activateIgnoringOtherApps:YES]; [_settingsWindow makeKeyAndOrderFront:nil];
+    [self startPermissionMonitoring];
+}
+- (void)saveSettings:(id)sender {
+    if (_state) { _settingsStatus.stringValue=@"Завершите запись перед изменением настроек."; return; }
+    _settingsStatus.stringValue=@"Настройки сохранены.";
+    [_prefs setBool:_pasteCheck.state==NSControlStateValueOn forKey:@"AutoPaste"];
+    [_prefs setBool:_hudCheck.state==NSControlStateValueOn forKey:@"ShowHUD"];
+    [_prefs setInteger:_threadsPopup.selectedItem.title.integerValue forKey:@"Threads"];
+    [_prefs setInteger:_heightPopup.selectedItem.title.integerValue forKey:@"HUDHeight"];
+    [_prefs setObject:_audioPopup.selectedItem.representedObject?:@"" forKey:@"InputUID"];
+    if (sender==_languagePopup) {
+        NSInteger index=_languagePopup.indexOfSelectedItem;
+        if (index>=0 && index<(NSInteger)_languageItem.submenu.itemArray.count)
+            [self changeLanguage:_languageItem.submenu.itemArray[index]];
+    }
+    NSInteger choice=_hotkeyPopup.indexOfSelectedItem;
+    if (choice!=_hotkeyChoice) {
+        if ([self registerHotkey:choice]) { [_prefs setInteger:choice forKey:@"Hotkey"]; [self state:0]; }
+        else { [_hotkeyPopup selectItemAtIndex:_hotkeyChoice]; _settingsStatus.stringValue=@"Сочетание занято. Сохранена прежняя горячая клавиша."; }
+    }
+    if (sender==_loginCheck) {
+        NSError *err=nil; BOOL ok;
+        if (_loginCheck.state==NSControlStateValueOn) ok=[SMAppService.mainAppService registerAndReturnError:&err];
+        else ok=[SMAppService.mainAppService unregisterAndReturnError:&err];
+        if (!ok) _settingsStatus.stringValue=err.localizedDescription?:@"Не удалось изменить автозапуск.";
+        [self refreshSettings:nil];
+    }
+}
+
+- (void)activeAppChanged:(NSNotification *)notice {
+    NSRunningApplication *app = notice.userInfo[NSWorkspaceApplicationKey];
+    if (app && app.processIdentifier != NSProcessInfo.processInfo.processIdentifier)
+        _lastExternalApp = app;
+}
+- (void)updatePermission {
+    _permissionItem.title = AXIsProcessTrusted() ?
+        @"Автовставка: разрешена ✓" : @"Автовставка: разрешить доступ…";
+}
+- (void)setPreview:(NSString *)text {
+    NSString *value = text ?: @"";
+    NSFont *font = [NSFont systemFontOfSize:15];
+    NSDictionary *attrs = @{NSFontAttributeName:font, NSForegroundColorAttributeName:NSColor.whiteColor};
+    [_preview.textStorage setAttributedString:[[NSAttributedString alloc] initWithString:value attributes:attrs]];
+    [_preview.layoutManager ensureLayoutForTextContainer:_preview.textContainer];
+    CGFloat full = ceil([_preview.layoutManager usedRectForTextContainer:_preview.textContainer].size.height) + 10;
+    NSScreen *screen = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+    NSRect f = screen ? screen.visibleFrame : NSMakeRect(0,0,1000,800);
+    CGFloat viewH = MIN(MAX(full,36), MAX(80,MIN([_prefs integerForKey:@"HUDHeight"],f.size.height*0.65)));
+    CGFloat h = viewH + 70;
+    [_hud setFrame:NSMakeRect(NSMidX(f)-245,NSMaxY(f)-h-20,490,h) display:YES];
+    _body.frame = NSMakeRect(0,0,490,h);
+    _heading.frame = NSMakeRect(20,h-38,450,24);
+    _scroll.frame = NSMakeRect(20,16,450,viewH);
+    [_preview setFrameSize:NSMakeSize(436,MAX(full,viewH))];
+    [_preview scrollRangeToVisible:NSMakeRange(value.length,0)];
+}
+- (void)show:(NSString *)heading text:(NSString *)text {
+    _heading.stringValue = heading ?: @"";
+    [self setPreview:text];
+    if ([_prefs boolForKey:@"ShowHUD"]) [_hud orderFrontRegardless];
+}
+- (void)hideLater {
+    NSUInteger g = _generation;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6*NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (self->_state == 0 && self->_generation == g) [self->_hud orderOut:nil];
+    });
+}
+- (void)updateStatusIcon:(NSInteger)s {
+    NSString *symbol = s == 2 ? @"mic.fill" : (s == 0 ? @"waveform" : @"ellipsis");
+    NSImage *image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:@"TinyASR Dictation"];
+    if (image) {
+        image = [image imageWithSymbolConfiguration:
+            [NSImageSymbolConfiguration configurationWithPointSize:15 weight:NSFontWeightMedium]];
+        image.template = YES;
+        _item.button.image = image;
+        _item.button.imagePosition = NSImageLeft;
+    }
+    _item.button.title = s == 0 ? @"ASR" : (s == 2 ? @"REC" : @"…");
+}
+- (void)state:(NSInteger)s {
+    _state = s;
+    NSArray *titles = @[[NSString stringWithFormat:@"Начать диктовку (%@)",[self hotkeyName]], @"Подготовка…", [NSString stringWithFormat:@"Завершить диктовку (%@)",[self hotkeyName]], @"Распознавание…"];
+    _toggleItem.title = titles[s]; _toggleItem.enabled = (s==0 || s==2);
+    _languageItem.enabled = (s==0);
+    _settingsItem.enabled = (s==0);
+    if (s!=0) {
+        [self stopPermissionMonitoring];
+        [_settingsWindow orderOut:nil];
+    }
+    [self updateStatusIcon:s];
+}
+- (void)changeLanguage:(NSMenuItem *)sender {
+    if (_state) return;
+    _language = [sender.representedObject copy];
+    [_prefs setObject:_language forKey:@"Language"];
+    _languageItem.title = [@"Язык: " stringByAppendingString:sender.title];
+    for (NSMenuItem *i in _languageItem.submenu.itemArray)
+        i.state = (i==sender ? NSControlStateValueOn : NSControlStateValueOff);
+}
+- (void)copyLast:(id)sender {
+    if (!_last.length) return;
+    [[NSPasteboard generalPasteboard] clearContents];
+    [[NSPasteboard generalPasteboard] setString:_last forType:NSPasteboardTypeString];
+    _resultItem.title = @"Последний текст скопирован";
+}
+- (void)requestAccessibility:(id)sender {
+    NSDictionary *opts = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt:@YES};
+    BOOL trusted = AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
+    _resultItem.title = trusted ? @"Автовставка разрешена" : @"Разрешите TinyASR в системных настройках";
+    [self updatePermission];
+    [self refreshPermissionsLabel];
+}
+- (void)fail:(NSString *)message {
+    [self state:0];
+    _resultItem.title = message;
+    [self show:@"TinyASR · ошибка" text:message];
+    [self hideLater];
+}
+- (void)toggle:(id)sender {
+    if (_state == 2) { [self stop]; return; }
+    if (_state != 0) return;
+    _generation++;
+    _target = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (!_target || _target.processIdentifier == NSProcessInfo.processInfo.processIdentifier)
+        _target = _lastExternalApp;
+    [self updatePermission];
+    [self state:1];
+    [self show:@"Подготовка TinyASR" text:@"Подключение микрофона…"];
+    AVAuthorizationStatus auth = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+    if (auth == AVAuthorizationStatusAuthorized) { [self prepare]; return; }
+    if (auth == AVAuthorizationStatusDenied || auth == AVAuthorizationStatusRestricted) {
+        [self fail:@"Разрешите микрофон: Настройки → Конфиденциальность → Микрофон."]; return;
+    }
+    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (granted) [self prepare];
+            else [self fail:@"Нет разрешения на использование микрофона."];
+        });
+    }];
+}
+- (void)prepare {
+    NSString *language = [_language copy];
+    uint32_t threads = (uint32_t)MAX(1, MIN(8, [_prefs integerForKey:@"Threads"]));
+    NSUInteger generation = _generation;
+    dispatch_async(_worker, ^{
+        self->_workerGeneration = generation;
+        char err[512] = {0};
+        if (!self->_model) {
+            NSString *base = [[NSBundle mainBundle].resourcePath stringByAppendingPathComponent:@"Models"];
+            if (![[NSFileManager defaultManager] fileExistsAtPath:base]) {
+                base = [NSHomeDirectory() stringByAppendingPathComponent:@"AI/tinyasr-cli"];
+            }
+            NSString *asr = [base stringByAppendingPathComponent:@"en-ru-uk.tzf"];
+            NSString *vad = [base stringByAppendingPathComponent:@"silero_vad.onnx"];
+            self->_model = tinyasr_load_file(asr.fileSystemRepresentation, vad.fileSystemRepresentation, err, sizeof(err));
+
+        }
+        if (self->_model) {
+            tinyasr_set_threads(self->_model, threads);
+            self->_session = tinyasr_session_new(self->_model, language.UTF8String, NULL, 4, 0, err, sizeof(err));
+        }
+        if (!self->_session) {
+            NSString *message = [NSString stringWithUTF8String:err] ?: @"Ошибка загрузки модели";
+            dispatch_async(dispatch_get_main_queue(), ^{ [self fail:message]; }); return;
+        }
+        self->_committed = [NSMutableString string]; self->_draft = @"";
+        dispatch_async(dispatch_get_main_queue(), ^{ [self startCapture]; });
+    });
+}
+- (void)startCapture {
+    _engine = [[AVAudioEngine alloc] init];
+    AVAudioInputNode *input = _engine.inputNode;
+    NSString *uid = [_prefs stringForKey:@"InputUID"];
+    if (uid.length) {
+        AudioDeviceID device = [self deviceForUID:uid];
+        if (device == kAudioObjectUnknown || !input.audioUnit ||
+            AudioUnitSetProperty(input.audioUnit, kAudioOutputUnitProperty_CurrentDevice,
+                kAudioUnitScope_Global, 0, &device, sizeof(device)) != noErr) {
+            [self captureFailed:@"Выбранный микрофон недоступен. Выберите другой в настройках."]; return;
+        }
+    }
+    AVAudioFormat *hw = [input outputFormatForBus:0];
+    if (hw.sampleRate <= 0 || hw.channelCount == 0 || hw.commonFormat != AVAudioPCMFormatFloat32 || hw.isInterleaved) {
+        [self captureFailed:@"Вход микрофона недоступен или имеет неподдерживаемый формат."]; return;
+    }
+    _inputFormat = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:hw.sampleRate channels:1];
+    _outputFormat = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:16000 channels:1];
+    _converter = [[AVAudioConverter alloc] initFromFormat:_inputFormat toFormat:_outputFormat];
+    if (!_converter) { [self captureFailed:@"Не удалось создать преобразователь аудио."]; return; }
+    NSUInteger generation = _generation;
+    [input installTapOnBus:0 bufferSize:1024 format:hw block:^(AVAudioPCMBuffer *buffer, AVAudioTime *time) {
+        (void)time;
+        if (!buffer.frameLength || !buffer.floatChannelData) return;
+        NSData *bytes = [NSData dataWithBytes:buffer.floatChannelData[0] length:buffer.frameLength*sizeof(float)];
+        dispatch_async(self->_worker, ^{
+            if (!self->_session || self->_workerGeneration != generation) return;
+            [self consume:bytes generation:generation];
+        });
+    }];
+    NSError *error = nil;
+    if (![_engine startAndReturnError:&error]) {
+        [input removeTapOnBus:0];
+        [self captureFailed:error.localizedDescription ?: @"Микрофон не запустился."];
+        return;
+    }
+    [self state:2];
+    _resultItem.title = @"Запись с микрофона";
+    [self show:[NSString stringWithFormat:@"● Запись · %@ для остановки",[self hotkeyName]] text:@"Говорите…"];
+}
+- (void)captureFailed:(NSString *)message {
+    [_engine stop]; _engine = nil;
+    dispatch_async(_worker, ^{
+        if (self->_session) tinyasr_session_free(self->_session);
+        self->_session = NULL;
+        dispatch_async(dispatch_get_main_queue(), ^{ [self fail:message]; });
+    });
+}
+- (void)consume:(NSData *)bytes generation:(NSUInteger)g {
+    @autoreleasepool {
+        AVAudioFrameCount count = (AVAudioFrameCount)(bytes.length/sizeof(float));
+        AVAudioPCMBuffer *inbuf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:_inputFormat frameCapacity:count];
+        inbuf.frameLength = count;
+        memcpy(inbuf.floatChannelData[0], bytes.bytes, bytes.length);
+        AVAudioFrameCount capacity = (AVAudioFrameCount)ceil(count*16000.0/_inputFormat.sampleRate)+64;
+        AVAudioPCMBuffer *outbuf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:_outputFormat frameCapacity:capacity];
+        __block BOOL supplied = NO;
+        NSError *error = nil;
+        AVAudioConverterOutputStatus status = [_converter convertToBuffer:outbuf error:&error
+            withInputFromBlock:^AVAudioBuffer *(AVAudioPacketCount requested, AVAudioConverterInputStatus *outStatus) {
+                (void)requested;
+                if (supplied) { *outStatus=AVAudioConverterInputStatus_NoDataNow; return nil; }
+                supplied=YES; *outStatus=AVAudioConverterInputStatus_HaveData; return inbuf;
+            }];
+        if (status == AVAudioConverterOutputStatus_Error) return;
+        if (outbuf.frameLength) {
+            [self events:parseEvents(tinyasr_session_push(_session, outbuf.floatChannelData[0], outbuf.frameLength))];
+            NSMutableString *display = [_committed mutableCopy]; appendText(display, _draft);
+            NSString *snapshot = [display copy];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self->_state == 2 && self->_generation == g && snapshot.length) [self setPreview:snapshot];
+            });
+        }
+    }
+}
+- (void)events:(NSArray *)events {
+    for (NSDictionary *event in events) {
+        NSString *kind = event[@"type"];
+        if ([kind isEqualToString:@"commit"]) {
+            appendText(_committed, joinWords(event[@"words"])); _draft = @"";
+        } else if ([kind isEqualToString:@"replace"]) {
+            [_committed setString:joinWords(event[@"words"])]; _draft = @"";
+        } else if ([kind isEqualToString:@"partial"]) {
+            NSMutableString *p = [joinWords(event[@"open"]) mutableCopy]; appendText(p, joinWords(event[@"tail"])); _draft = p;
+        }
+    }
+}
+- (void)stop {
+    [self state:3];
+    [_engine.inputNode removeTapOnBus:0];
+    [_engine stop]; _engine = nil;
+    [self show:@"Завершение записи…" text:_preview.string];
+    dispatch_async(_worker, ^{
+        if (self->_session) {
+            [self events:parseEvents(tinyasr_session_finish(self->_session))];
+            tinyasr_session_free(self->_session); self->_session = NULL;
+        }
+        NSString *result = [self->_committed copy] ?: @"";
+        self->_converter = nil;
+        dispatch_async(dispatch_get_main_queue(), ^{ [self deliver:result]; });
+    });
+}
+- (void)deliver:(NSString *)result {
+    [self state:0];
+    if (!result.length) {
+        _resultItem.title = @"Речь не распознана";
+        [self show:@"Диктовка завершена" text:@"Речь не распознана."];
+        [self hideLater]; return;
+    }
+    _last = result; [self copyLast:nil];
+    [self updatePermission];
+    if (![_prefs boolForKey:@"AutoPaste"]) {
+        _resultItem.title = @"Автовставка выключена · текст скопирован";
+        [self show:@"Скопировано в буфер обмена" text:result];
+        [self hideLater]; return;
+    }
+    if (!AXIsProcessTrusted()) {
+        _resultItem.title = @"Нет универсального доступа · текст скопирован";
+        [self show:@"Скопировано · разрешите автовставку" text:result];
+        [self hideLater]; return;
+    }
+    NSUInteger generation = _generation;
+    NSRunningApplication *target = _target;
+    pid_t ownPID = NSProcessInfo.processInfo.processIdentifier;
+    [self show:@"Готово · текст скопирован" text:result];
+    // Wait for the global hotkey modifiers to be released, then verify focus.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250*NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (self->_state != 0 || self->_generation != generation) return;
+        NSRunningApplication *current = NSWorkspace.sharedWorkspace.frontmostApplication;
+        if (!target || !current || target.processIdentifier != current.processIdentifier ||
+            target.processIdentifier == ownPID) {
+            self->_resultItem.title = @"Окно изменилось · вставьте текст через ⌘V";
+            [self show:@"Скопировано · окно изменилось" text:result];
+            [self hideLater]; return;
+        }
+        CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+        CGEventRef down = CGEventCreateKeyboardEvent(source, kVK_ANSI_V, true);
+        CGEventRef up = CGEventCreateKeyboardEvent(source, kVK_ANSI_V, false);
+        if (down && up) {
+            CGEventSetFlags(down, kCGEventFlagMaskCommand);
+            CGEventSetFlags(up, kCGEventFlagMaskCommand);
+            CGEventPost(kCGSessionEventTap, down);
+            CGEventPost(kCGSessionEventTap, up);
+            self->_resultItem.title = @"Команда вставки отправлена";
+            [self show:@"Готово · команда вставки отправлена" text:result];
+        } else {
+            self->_resultItem.title = @"Не удалось отправить вставку · используйте ⌘V";
+        }
+        if (down) CFRelease(down); if (up) CFRelease(up); if (source) CFRelease(source);
+        [self hideLater];
+    });
+}
+- (void)quit:(id)sender {
+    if (_state != 0) { _resultItem.title = @"Сначала завершите запись"; return; }
+    [NSApp terminate:nil];
+}
+- (void)applicationWillTerminate:(NSNotification *)note {
+    [self stopPermissionMonitoring];
+    if (_hotkey) UnregisterEventHotKey(_hotkey);
+    if (_handler) RemoveEventHandler(_handler);
+    dispatch_sync(_worker, ^{
+        if (self->_session) tinyasr_session_free(self->_session);
+        if (self->_model) tinyasr_free(self->_model);
+    });
+}
+@end
+
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        NSApplication *app = NSApplication.sharedApplication;
+        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        Dictation *delegate = [[Dictation alloc] init];
+        app.delegate = delegate;
+        [app run];
+    }
+    return 0;
+}
