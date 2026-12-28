@@ -49,6 +49,7 @@ static NSArray *parseEvents(const char *json) {
     NSProgressIndicator *_fileProgress;
     NSTextField *_fileStatus;
     NSString *_lastFileText, *_lastFileName;
+    BOOL _inputInterrupted;
     atomic_bool _fileCancelled;
     NSWindow *_settingsWindow;
     NSButton *_pasteCheck, *_hudCheck, *_loginCheck;
@@ -85,6 +86,10 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     (void)note;
     _worker = dispatch_queue_create("local.tinyasr.recognition", DISPATCH_QUEUE_SERIAL);
+    dispatch_async(_worker, ^{
+        char reason[512] = {0};
+        [self loadModel:reason length:sizeof(reason)];
+    });
     _prefs = NSUserDefaults.standardUserDefaults;
     [_prefs registerDefaults:@{@"Language":@"ru", @"AutoPaste":@YES, @"ShowHUD":@YES,
         @"Threads":@4, @"Hotkey":@0, @"HUDHeight":@320, @"InputUID":@""}];
@@ -297,6 +302,9 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
         _settingsWindow.releasedWhenClosed=NO; [_settingsWindow center];
         NSView *v=_settingsWindow.contentView;
         NSTextField *heading=[self label:@"Основные настройки" frame:NSMakeRect(24,607,510,28) view:v];
+        NSButton *termsButton = [NSButton buttonWithTitle:@"Имена и термины…" target:self action:@selector(editTerms:)];
+        termsButton.frame = NSMakeRect(337,604,201,32);
+        [v addSubview:termsButton];
         heading.font=[NSFont systemFontOfSize:19 weight:NSFontWeightSemibold];
         _pasteCheck=[self check:@"Автоматически вставлять распознанный текст" frame:NSMakeRect(24,572,512,24) view:v];
         _hudCheck=[self check:@"Показывать окно диктовки и расшифровку" frame:NSMakeRect(24,543,512,24) view:v];
@@ -525,6 +533,22 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     atomic_store(&_fileCancelled, true);
     _fileStatus.stringValue = @"Отмена после текущего фрагмента…";
 }
+- (void)editTerms:(id)sender {
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"Имена и термины";
+    alert.informativeText = @"Введите по одной подсказке на строку для диктовки и расшифровки файлов.";
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0,0,350,160)];
+    scroll.hasVerticalScroller = YES;
+    NSTextView *editor = [[NSTextView alloc] initWithFrame:scroll.contentView.bounds];
+    editor.richText = NO;
+    editor.string = [_prefs stringForKey:@"Terms"] ?: @"";
+    scroll.documentView = editor;
+    alert.accessoryView = scroll;
+    alert.window.initialFirstResponder = editor;
+    [alert addButtonWithTitle:@"Сохранить"];
+    [alert addButtonWithTitle:@"Отменить"];
+    if ([alert runModal] == NSAlertFirstButtonReturn) [_prefs setObject:editor.string forKey:@"Terms"];
+}
 - (void)openAudioFile:(id)sender {
     (void)sender;
     if (_state) return;
@@ -537,6 +561,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     if ([panel runModal] != NSModalResponseOK || !panel.URL) { [self state:0]; return; }
     NSURL *url = panel.URL;
     NSString *name = url.URLByDeletingPathExtension.lastPathComponent ?: @"Расшифровка";
+    NSString *terms = [_prefs stringForKey:@"Terms"];
     NSString *language = [_language copy];
     uint32_t threads = (uint32_t)MAX(1, MIN(8, [_prefs integerForKey:@"Threads"]));
     NSUInteger generation = ++_generation;
@@ -550,7 +575,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
         BOOL ok = NO;
         if (self->_model && !atomic_load(&self->_fileCancelled)) {
             tinyasr_set_threads(self->_model, threads);
-            ok = TranscribeAudioFile(url, self->_model, language, &self->_fileCancelled, ^(double fraction) {
+            ok = TranscribeAudioFile(url, self->_model, language, terms, &self->_fileCancelled, ^(double fraction) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (self->_state == 4 && self->_generation == generation && !atomic_load(&self->_fileCancelled)) {
                         self->_fileProgress.doubleValue = fraction * 100;
@@ -601,6 +626,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
 }
 
 - (void)prepare {
+    NSString *terms = [_prefs stringForKey:@"Terms"];
     NSString *language = [_language copy];
     uint32_t threads = (uint32_t)MAX(1, MIN(8, [_prefs integerForKey:@"Threads"]));
     NSUInteger generation = _generation;
@@ -612,6 +638,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
             tinyasr_set_threads(self->_model, threads);
             self->_session = tinyasr_session_new(self->_model, language.UTF8String, NULL, 4, 0, err, sizeof(err));
         }
+        if (self->_session && terms.length) tinyasr_session_set_context(self->_session, terms.UTF8String, NULL, NULL, 0);
         if (!self->_session) {
             NSString *message = [NSString stringWithUTF8String:err] ?: @"Ошибка загрузки модели";
             dispatch_async(dispatch_get_main_queue(), ^{ [self fail:message]; }); return;
@@ -656,6 +683,8 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
         [self captureFailed:error.localizedDescription ?: @"Микрофон не запустился."];
         return;
     }
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(audioChanged:)
+        name:AVAudioEngineConfigurationChangeNotification object:_engine];
     [self state:2];
     _resultItem.title = @"Запись с микрофона";
     [self show:[NSString stringWithFormat:@"● Запись · %@ для остановки",[self hotkeyName]] text:@"Говорите…"];
@@ -707,13 +736,41 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
         }
     }
 }
+- (void)audioChanged:(NSNotification *)note {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self->_state != 2 || note.object != self->_engine) return;
+        [self state:3];
+        self->_inputInterrupted = YES;
+        [self finishCapture];
+    });
+}
 - (void)stop {
     [self state:3];
+    NSUInteger generation = _generation;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (self->_state == 3 && self->_generation == generation) [self finishCapture];
+    });
+}
+- (void)finishCapture {
+    [NSNotificationCenter.defaultCenter removeObserver:self name:AVAudioEngineConfigurationChangeNotification object:_engine];
     [_engine.inputNode removeTapOnBus:0];
     [_engine stop]; _engine = nil;
     [self show:@"Завершение записи…" text:_preview.string];
     dispatch_async(_worker, ^{
         if (self->_session) {
+            AVAudioPCMBuffer *tail = [[AVAudioPCMBuffer alloc] initWithPCMFormat:self->_outputFormat frameCapacity:4096];
+            while (tail) {
+                tail.frameLength = 0;
+                AVAudioConverterOutputStatus status = [self->_converter convertToBuffer:tail error:NULL
+                    withInputFromBlock:^AVAudioBuffer *(AVAudioPacketCount count, AVAudioConverterInputStatus *state) {
+                        (void)count;
+                        *state = AVAudioConverterInputStatus_EndOfStream;
+                        return nil;
+                    }];
+                if (status == AVAudioConverterOutputStatus_Error || !tail.frameLength) break;
+                [self events:parseEvents(tinyasr_session_push(self->_session, tail.floatChannelData[0], tail.frameLength))];
+                if (status == AVAudioConverterOutputStatus_EndOfStream) break;
+            }
             [self events:parseEvents(tinyasr_session_finish(self->_session))];
             tinyasr_session_free(self->_session); self->_session = NULL;
         }
@@ -724,19 +781,29 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
 }
 - (void)deliver:(NSString *)result {
     [self state:0];
+    if (_inputInterrupted) {
+        _inputInterrupted = NO;
+        if (result.length) _last = result;
+        _resultItem.title = @"Запись прервана · проверьте микрофон в настройках";
+        [self show:_resultItem.title text:result.length ? @"Текст доступен через «Скопировать последний текст»" : @"Речь не распознана"];
+        [self hideLater];
+        return;
+    }
     if (!result.length) {
         _resultItem.title = @"Речь не распознана";
         [self show:@"Диктовка завершена" text:@"Речь не распознана."];
         [self hideLater]; return;
     }
-    _last = result; [self copyLast:nil];
+    _last = result;
     [self updatePermission];
     if (![_prefs boolForKey:@"AutoPaste"]) {
+        [self copyLast:nil];
         _resultItem.title = @"Автовставка выключена · текст скопирован";
         [self show:@"Скопировано в буфер обмена" text:result];
         [self hideLater]; return;
     }
     if (!AXIsProcessTrusted()) {
+        [self copyLast:nil];
         _resultItem.title = @"Нет универсального доступа · текст скопирован";
         [self show:@"Скопировано · разрешите автовставку" text:result];
         [self hideLater]; return;
@@ -744,13 +811,14 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     NSUInteger generation = _generation;
     NSRunningApplication *target = _target;
     pid_t ownPID = NSProcessInfo.processInfo.processIdentifier;
-    [self show:@"Готово · текст скопирован" text:result];
+    [self show:@"Подготовка вставки" text:result];
     // Wait for the global hotkey modifiers to be released, then verify focus.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250*NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         if (self->_state != 0 || self->_generation != generation) return;
         NSRunningApplication *current = NSWorkspace.sharedWorkspace.frontmostApplication;
         if (!target || !current || target.processIdentifier != current.processIdentifier ||
             target.processIdentifier == ownPID) {
+            [self copyLast:nil];
             self->_resultItem.title = @"Окно изменилось · вставьте текст через ⌘V";
             [self show:@"Скопировано · окно изменилось" text:result];
             [self hideLater]; return;
@@ -759,6 +827,32 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
         CGEventRef down = CGEventCreateKeyboardEvent(source, kVK_ANSI_V, true);
         CGEventRef up = CGEventCreateKeyboardEvent(source, kVK_ANSI_V, false);
         if (down && up) {
+            NSPasteboard *board = NSPasteboard.generalPasteboard;
+            NSInteger before = board.changeCount;
+            NSMutableArray *saved = [NSMutableArray array];
+            BOOL complete = YES;
+            for (NSPasteboardItem *item in board.pasteboardItems) {
+                NSPasteboardItem *copy = [NSPasteboardItem new];
+                for (NSString *type in item.types) {
+                    NSData *data = [item dataForType:type];
+                    if (!data || ![copy setData:data forType:type]) complete = NO;
+                }
+                [saved addObject:copy];
+            }
+            if (!complete || before != board.changeCount) {
+                CFRelease(down); CFRelease(up);
+                if (source) CFRelease(source);
+                self->_resultItem.title = @"Вставка отменена · скопируйте последний текст из меню";
+                [self hideLater];
+                return;
+            }
+            [self copyLast:nil];
+            NSInteger pasted = board.changeCount;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 600*NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                if (board.changeCount != pasted) return;
+                [board clearContents];
+                if (saved.count) [board writeObjects:saved];
+            });
             CGEventSetFlags(down, kCGEventFlagMaskCommand);
             CGEventSetFlags(up, kCGEventFlagMaskCommand);
             CGEventPost(kCGSessionEventTap, down);
@@ -766,6 +860,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
             self->_resultItem.title = @"Команда вставки отправлена";
             [self show:@"Готово · команда вставки отправлена" text:result];
         } else {
+            [self copyLast:nil];
             self->_resultItem.title = @"Не удалось отправить вставку · используйте ⌘V";
         }
         if (down) CFRelease(down); if (up) CFRelease(up); if (source) CFRelease(source);

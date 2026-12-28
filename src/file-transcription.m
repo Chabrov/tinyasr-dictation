@@ -6,7 +6,7 @@ static NSError *FileError(NSString *message) {
                             userInfo:@{NSLocalizedDescriptionKey:message}];
 }
 
-BOOL TranscribeAudioFile(NSURL *url, const tinyasr_models *model, NSString *language,
+BOOL TranscribeAudioFile(NSURL *url, const tinyasr_models *model, NSString *language, NSString *terms,
                          atomic_bool *cancelled, void (^progress)(double),
                          NSString **result, NSError **error) {
     if (result) *result = nil;
@@ -30,6 +30,7 @@ BOOL TranscribeAudioFile(NSURL *url, const tinyasr_models *model, NSString *lang
         if (error) *error = FileError(reason[0] ? @(reason) : @"Не удалось начать распознавание.");
         return NO;
     }
+    if (terms.length) tinyasr_file_set_context(file, terms.UTF8String, NULL, NULL, 0);
     NSMutableString *text = [NSMutableString string];
     BOOL ok = YES, done = NO;
     NSError *failure = nil;

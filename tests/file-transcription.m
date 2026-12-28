@@ -10,25 +10,25 @@ int main(int argc, char **argv) {
         __block atomic_bool cancelled = ATOMIC_VAR_INIT(true);
         NSString *result = nil;
         NSError *error = nil;
-        BOOL ok = TranscribeAudioFile(url, model, @"en", &cancelled, nil, &result, &error);
+        BOOL ok = TranscribeAudioFile(url, model, @"en", @"transcription", &cancelled, nil, &result, &error);
         if (ok || error.code != NSUserCancelledError) { tinyasr_free(model); return 3; }
         atomic_store(&cancelled, false);
         error = nil;
-        ok = TranscribeAudioFile([url URLByAppendingPathComponent:@"missing.wav"], model, @"en",
+        ok = TranscribeAudioFile([url URLByAppendingPathComponent:@"missing.wav"], model, @"en", @"transcription",
                                  &cancelled, nil, &result, &error);
         if (ok || !error) { tinyasr_free(model); return 4; }
         error = nil;
-        ok = TranscribeAudioFile(url, model, @"invalid-language", &cancelled, nil, &result, &error);
+        ok = TranscribeAudioFile(url, model, @"invalid-language", nil, &cancelled, nil, &result, &error);
         if (ok || !error) { tinyasr_free(model); return 8; }
         error = nil;
-        ok = TranscribeAudioFile(url, model, @"en", &cancelled, ^(double p) {
+        ok = TranscribeAudioFile(url, model, @"en", @"transcription", &cancelled, ^(double p) {
             if (p > 0) atomic_store(&cancelled, true);
         }, &result, &error);
         if (ok || error.code != NSUserCancelledError) { tinyasr_free(model); return 9; }
         atomic_store(&cancelled, false);
         __block double progress = -1;
         error = nil;
-        ok = TranscribeAudioFile(url, model, @"en", &cancelled, ^(double p) {
+        ok = TranscribeAudioFile(url, model, @"en", @"transcription", &cancelled, ^(double p) {
             if (p >= progress) progress = p;
         }, &result, &error);
         tinyasr_free(model);
