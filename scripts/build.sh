@@ -22,6 +22,10 @@ BUILD="$(mktemp -d "$DEST/.build.XXXXXX")"
 trap 'rm -rf "$BUILD"' EXIT
 BUNDLE="$BUILD/TinyASR Dictation.app"
 mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources" "$BUILD/TinyASR.iconset"
+mkdir -p "$BUNDLE/Contents/Resources/Models"
+for extra in tinylid.bin tinypar.tpar; do
+  gzip -dc "$ROOT/models/$extra.gz" > "$BUNDLE/Contents/Resources/Models/$extra"
+done
 cp "$HERE/resources/Info.plist" "$BUNDLE/Contents/Info.plist"
 for size in 16 32 128 256 512; do
   /usr/bin/sips -z "$size" "$size" "$HERE/resources/icon.png" --out "$BUILD/TinyASR.iconset/icon_${size}x${size}.png" >/dev/null

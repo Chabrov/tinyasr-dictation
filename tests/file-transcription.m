@@ -10,32 +10,36 @@ int main(int argc, char **argv) {
         __block atomic_bool cancelled = ATOMIC_VAR_INIT(true);
         NSString *result = nil;
         NSError *error = nil;
-        BOOL ok = TranscribeAudioFile(url, model, @"en", @"transcription", &cancelled, nil, &result, &error);
+        BOOL ok = TranscribeAudioFile(url, model, @"en", @"transcription", &cancelled, nil, &result, NULL, &error);
         if (ok || error.code != NSUserCancelledError) { tinyasr_free(model); return 3; }
         atomic_store(&cancelled, false);
         error = nil;
         ok = TranscribeAudioFile([url URLByAppendingPathComponent:@"missing.wav"], model, @"en", @"transcription",
-                                 &cancelled, nil, &result, &error);
+                                 &cancelled, nil, &result, NULL, &error);
         if (ok || !error) { tinyasr_free(model); return 4; }
         error = nil;
-        ok = TranscribeAudioFile(url, model, @"invalid-language", nil, &cancelled, nil, &result, &error);
+        ok = TranscribeAudioFile(url, model, @"invalid-language", nil, &cancelled, nil, &result, NULL, &error);
         if (ok || !error) { tinyasr_free(model); return 8; }
         error = nil;
         ok = TranscribeAudioFile(url, model, @"en", @"transcription", &cancelled, ^(double p) {
             if (p > 0) atomic_store(&cancelled, true);
-        }, &result, &error);
+        }, &result, NULL, &error);
         if (ok || error.code != NSUserCancelledError) { tinyasr_free(model); return 9; }
         atomic_store(&cancelled, false);
         __block double progress = -1;
         error = nil;
-        ok = TranscribeAudioFile(url, model, @"en", @"transcription", &cancelled, ^(double p) {
+        NSString *srt = nil;
+        NSString *para = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Models/tinypar.tpar"];
+        if (!tinyasr_set_para_file(model, para.fileSystemRepresentation, reason, sizeof(reason))) return 10;
+        ok = TranscribeAudioFile(url, model, @"auto", @"transcription", &cancelled, ^(double p) {
             if (p >= progress) progress = p;
-        }, &result, &error);
+        }, &result, &srt, &error);
         tinyasr_free(model);
         if (!ok || !result.length || progress < 1) {
             fprintf(stderr, "Ошибка распознавания: %s\n", error.localizedDescription.UTF8String ?: "нет текста или прогресса");
             return 5;
         }
+        if (![srt containsString:@" --> "]) return 11;
         printf("Расшифровка: %s\n", result.UTF8String);
         NSString *destination = [[url URLByDeletingLastPathComponent] path];
         destination = [destination stringByAppendingPathComponent:@"result.txt"];

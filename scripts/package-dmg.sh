@@ -44,6 +44,9 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$WORK/icon/TinyASR.iconset" -o "$RES/TinyASR.icns"
 gzip -dc "$ROOT/models/en-ru-uk.tzf.gz" > "$RES/Models/en-ru-uk.tzf"
+for extra in tinylid.bin tinypar.tpar; do
+  gzip -dc "$ROOT/models/$extra.gz" > "$RES/Models/$extra"
+done
 gzip -dc "$ROOT/models/silero_vad.onnx.gz" > "$RES/Models/silero_vad.onnx"
 cp "$HERE/LICENSE" "$RES/Licenses/Application-GPL.txt"
 cp "$ROOT/LICENSE" "$RES/Licenses/TinyASR-GPL.txt"
@@ -88,7 +91,7 @@ codesign --verify --strict --verbose=2 "$APP"
 # Исходники соответствуют ревизиям, из которых собрана программа.
 git -C "$HERE" archive --format=tar.gz --prefix=tinyasr-dictation/ HEAD > "$STAGE/Sources/tinyasr-dictation-source.tar.gz"
 git -C "$ROOT" archive --format=tar.gz --prefix=tinyasr/ "$REV" \
-  Cargo.toml LICENSE README.md src include models/en-ru-uk.tzf.gz models/silero_vad.onnx.gz \
+  Cargo.toml LICENSE README.md src include models/en-ru-uk.tzf.gz models/silero_vad.onnx.gz models/tinylid.bin.gz models/tinypar.tpar.gz \
   > "$STAGE/Sources/tinyasr-source.tar.gz"
 ln -s /Applications "$STAGE/Applications"
 cat > "$STAGE/Установка.txt" <<'EOF'

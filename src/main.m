@@ -48,7 +48,7 @@ static NSArray *parseEvents(const char *json) {
     NSWindow *_fileWindow;
     NSProgressIndicator *_fileProgress;
     NSTextField *_fileStatus;
-    NSString *_lastFileText, *_lastFileName;
+    NSString *_lastSRT, *_lastFileText, *_lastFileName;
     BOOL _inputInterrupted;
     atomic_bool _fileCancelled;
     NSWindow *_settingsWindow;
@@ -556,13 +556,19 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     NSOpenPanel *panel = [NSOpenPanel openPanel];
     panel.title = @"Выберите аудиофайл";
     panel.allowedContentTypes = @[UTTypeAudio];
+    NSPopUpButton *languages = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0,0,290,30) pullsDown:NO];
+    [languages addItemsWithTitles:@[@"Язык файла · Авто", @"Русский", @"English", @"Українська"]];
+    NSArray *codes = @[@"auto", @"ru", @"en", @"uk"];
+    [languages selectItemAtIndex:[codes indexOfObject:_language]];
+    panel.accessoryView = languages;
+    panel.accessoryViewDisclosed = YES;
     panel.canChooseDirectories = NO; panel.allowsMultipleSelection = NO;
     [NSApp activateIgnoringOtherApps:YES];
     if ([panel runModal] != NSModalResponseOK || !panel.URL) { [self state:0]; return; }
     NSURL *url = panel.URL;
     NSString *name = url.URLByDeletingPathExtension.lastPathComponent ?: @"Расшифровка";
     NSString *terms = [_prefs stringForKey:@"Terms"];
-    NSString *language = [_language copy];
+    NSString *language = codes[languages.indexOfSelectedItem];
     uint32_t threads = (uint32_t)MAX(1, MIN(8, [_prefs integerForKey:@"Threads"]));
     NSUInteger generation = ++_generation;
     atomic_store(&_fileCancelled, false);
@@ -571,10 +577,13 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
         char reason[512] = {0};
         [self loadModel:reason length:sizeof(reason)];
         NSError *error = nil;
+        NSString *subtitles = nil;
         NSString *result = nil;
         BOOL ok = NO;
         if (self->_model && !atomic_load(&self->_fileCancelled)) {
             tinyasr_set_threads(self->_model, threads);
+            NSString *para = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Models/tinypar.tpar"];
+            BOOL formatted = tinyasr_set_para_file(self->_model, para.fileSystemRepresentation, reason, sizeof(reason));
             ok = TranscribeAudioFile(url, self->_model, language, terms, &self->_fileCancelled, ^(double fraction) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (self->_state == 4 && self->_generation == generation && !atomic_load(&self->_fileCancelled)) {
@@ -582,7 +591,8 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
                         self->_fileStatus.stringValue = [NSString stringWithFormat:@"Распознавание · %.0f%%", fraction * 100];
                     }
                 });
-            }, &result, &error);
+            }, &result, &subtitles, &error);
+            if (formatted) tinyasr_set_para(self->_model, NULL, 0, NULL, 0);
         } else if (!self->_model) {
             error = [NSError errorWithDomain:@"TinyASR.File" code:2
                 userInfo:@{NSLocalizedDescriptionKey:reason[0] ? @(reason) : @"Не удалось загрузить модель."}];
@@ -600,6 +610,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
                 alert.informativeText = error.localizedDescription ?: @"Проверьте файл и выбранный язык распознавания.";
                 [alert runModal]; [self state:0]; return;
             }
+            self->_lastSRT = subtitles;
             self->_lastFileText = [result copy]; self->_lastFileName = [name copy];
             self->_resultItem.title = @"Расшифровка файла готова";
             [self saveFile:nil];
@@ -612,14 +623,22 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     if (!_lastFileText.length) return;
     NSSavePanel *panel = [NSSavePanel savePanel];
     panel.title = @"Сохранить расшифровку";
-    panel.allowedContentTypes = @[UTTypePlainText];
-    panel.nameFieldStringValue = [(_lastFileName ?: @"Расшифровка") stringByAppendingPathExtension:@"txt"];
+    NSAlert *format = [NSAlert new];
+    format.messageText = @"Формат расшифровки";
+    [format addButtonWithTitle:@"Текст TXT"];
+    [format addButtonWithTitle:@"Субтитры SRT"];
+    [format addButtonWithTitle:@"Отменить"];
+    NSInteger choice = [format runModal];
+    if (choice == NSAlertThirdButtonReturn) return;
+    BOOL srt = choice == NSAlertSecondButtonReturn;
+    panel.allowedContentTypes = @[srt ? [UTType typeWithFilenameExtension:@"srt"] : UTTypePlainText];
+    panel.nameFieldStringValue = [(_lastFileName ?: @"Расшифровка") stringByAppendingPathExtension:(srt ? @"srt" : @"txt")];
     [NSApp activateIgnoringOtherApps:YES];
     if ([panel runModal] != NSModalResponseOK || !panel.URL) {
         _resultItem.title = @"Расшифровка готова · можно сохранить из меню"; return;
     }
     NSError *error = nil;
-    if (![_lastFileText writeToURL:panel.URL atomically:YES encoding:NSUTF8StringEncoding error:&error]) {
+    if (![(srt ? _lastSRT : _lastFileText) writeToURL:panel.URL atomically:YES encoding:NSUTF8StringEncoding error:&error]) {
         [NSApp presentError:error]; _resultItem.title = @"Не удалось сохранить расшифровку"; return;
     }
     _resultItem.title = @"Расшифровка сохранена";
