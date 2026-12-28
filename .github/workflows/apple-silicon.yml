@@ -28,6 +28,10 @@ jobs:
         env:
           TINYASR_ROOT: ${{ runner.temp }}/tinyasr
         run: bash scripts/test-permission-guide.sh
+      - name: Проверить расшифровку аудиофайла
+        env:
+          TINYASR_ROOT: ${{ runner.temp }}/tinyasr
+        run: bash scripts/test-file-transcription.sh
       - name: Собрать универсальный образ
         env:
           TINYASR_ROOT: ${{ runner.temp }}/tinyasr

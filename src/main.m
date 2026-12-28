@@ -1,4 +1,6 @@
 #import <Cocoa/Cocoa.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import "file-transcription.h"
 #import <AVFoundation/AVFoundation.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
@@ -42,7 +44,12 @@ static NSArray *parseEvents(const char *json) {
     NSView *_body;
     NSScrollView *_scroll;
     NSTextView *_preview;
-    NSMenuItem *_permissionItem, *_settingsItem;
+    NSMenuItem *_permissionItem, *_settingsItem, *_fileItem, *_saveFileItem;
+    NSWindow *_fileWindow;
+    NSProgressIndicator *_fileProgress;
+    NSTextField *_fileStatus;
+    NSString *_lastFileText, *_lastFileName;
+    atomic_bool _fileCancelled;
     NSWindow *_settingsWindow;
     NSButton *_pasteCheck, *_hudCheck, *_loginCheck;
     NSPopUpButton *_hotkeyPopup, *_threadsPopup, *_audioPopup, *_heightPopup, *_languagePopup;
@@ -104,6 +111,10 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
         if (entry.state == NSControlStateValueOn) _languageItem.title = [@"Язык: " stringByAppendingString:entry.title];
     }
     _languageItem.submenu = languages;
+    _fileItem = [menu addItemWithTitle:@"Расшифровать аудиофайл…" action:@selector(openAudioFile:) keyEquivalent:@""];
+    _fileItem.target = self;
+    _saveFileItem = [menu addItemWithTitle:@"Сохранить последнюю расшифровку файла…" action:@selector(saveFile:) keyEquivalent:@""];
+    _saveFileItem.target = self; _saveFileItem.enabled = NO;
     NSMenuItem *copy = [menu addItemWithTitle:@"Скопировать последний текст" action:@selector(copyLast:) keyEquivalent:@""];
     copy.target = self;
     _permissionItem = [menu addItemWithTitle:@"Разрешить автоматическую вставку…" action:@selector(requestAccessibility:) keyEquivalent:@""];
@@ -418,10 +429,12 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
 }
 - (void)state:(NSInteger)s {
     _state = s;
-    NSArray *titles = @[[NSString stringWithFormat:@"Начать диктовку (%@)",[self hotkeyName]], @"Подготовка…", [NSString stringWithFormat:@"Завершить диктовку (%@)",[self hotkeyName]], @"Распознавание…"];
+    NSArray *titles = @[[NSString stringWithFormat:@"Начать диктовку (%@)",[self hotkeyName]], @"Подготовка…", [NSString stringWithFormat:@"Завершить диктовку (%@)",[self hotkeyName]], @"Распознавание…", @"Расшифровка файла…"];
     _toggleItem.title = titles[s]; _toggleItem.enabled = (s==0 || s==2);
     _languageItem.enabled = (s==0);
     _settingsItem.enabled = (s==0);
+    _fileItem.enabled = (s==0);
+    _saveFileItem.enabled = (s==0 && _lastFileText.length>0);
     if (s!=0) {
         [self stopPermissionMonitoring];
         [_settingsWindow orderOut:nil];
@@ -477,6 +490,116 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
         });
     }];
 }
+// Модель и все сеансы используются только на рабочей очереди.
+- (void)loadModel:(char *)err length:(size_t)length {
+    if (_model) return;
+    NSString *base = [[NSBundle mainBundle].resourcePath stringByAppendingPathComponent:@"Models"];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:base])
+        base = [NSHomeDirectory() stringByAppendingPathComponent:@"AI/tinyasr-cli"];
+    NSString *asr = [base stringByAppendingPathComponent:@"en-ru-uk.tzf"];
+    NSString *vad = [base stringByAppendingPathComponent:@"silero_vad.onnx"];
+    _model = tinyasr_load_file(asr.fileSystemRepresentation, vad.fileSystemRepresentation, err, length);
+}
+
+- (void)showFileProgress:(NSString *)name {
+    _fileWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,440,140)
+        styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    _fileWindow.title = @"Расшифровка аудиофайла";
+    _fileWindow.releasedWhenClosed = NO;
+    NSView *view = _fileWindow.contentView;
+    _fileStatus = [NSTextField labelWithString:@"Загрузка модели…"];
+    _fileStatus.frame = NSMakeRect(20,99,400,22);
+    _fileStatus.toolTip = name; [view addSubview:_fileStatus];
+    _fileProgress = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(20,68,400,18)];
+    _fileProgress.style = NSProgressIndicatorStyleBar;
+    _fileProgress.minValue = 0; _fileProgress.maxValue = 100;
+    _fileProgress.doubleValue = 0; [view addSubview:_fileProgress];
+    NSButton *cancel = [NSButton buttonWithTitle:@"Отменить" target:self action:@selector(cancelFile:)];
+    cancel.frame = NSMakeRect(315,15,105,32);
+    cancel.keyEquivalent = @"\033"; [view addSubview:cancel];
+    [_fileWindow center];
+    [NSApp activateIgnoringOtherApps:YES]; [_fileWindow makeKeyAndOrderFront:nil];
+}
+- (void)cancelFile:(id)sender {
+    (void)sender;
+    atomic_store(&_fileCancelled, true);
+    _fileStatus.stringValue = @"Отмена после текущего фрагмента…";
+}
+- (void)openAudioFile:(id)sender {
+    (void)sender;
+    if (_state) return;
+    [self state:4];
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.title = @"Выберите аудиофайл";
+    panel.allowedContentTypes = @[UTTypeAudio];
+    panel.canChooseDirectories = NO; panel.allowsMultipleSelection = NO;
+    [NSApp activateIgnoringOtherApps:YES];
+    if ([panel runModal] != NSModalResponseOK || !panel.URL) { [self state:0]; return; }
+    NSURL *url = panel.URL;
+    NSString *name = url.URLByDeletingPathExtension.lastPathComponent ?: @"Расшифровка";
+    NSString *language = [_language copy];
+    uint32_t threads = (uint32_t)MAX(1, MIN(8, [_prefs integerForKey:@"Threads"]));
+    NSUInteger generation = ++_generation;
+    atomic_store(&_fileCancelled, false);
+    [self showFileProgress:name];
+    dispatch_async(_worker, ^{
+        char reason[512] = {0};
+        [self loadModel:reason length:sizeof(reason)];
+        NSError *error = nil;
+        NSString *result = nil;
+        BOOL ok = NO;
+        if (self->_model && !atomic_load(&self->_fileCancelled)) {
+            tinyasr_set_threads(self->_model, threads);
+            ok = TranscribeAudioFile(url, self->_model, language, &self->_fileCancelled, ^(double fraction) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (self->_state == 4 && self->_generation == generation && !atomic_load(&self->_fileCancelled)) {
+                        self->_fileProgress.doubleValue = fraction * 100;
+                        self->_fileStatus.stringValue = [NSString stringWithFormat:@"Распознавание · %.0f%%", fraction * 100];
+                    }
+                });
+            }, &result, &error);
+        } else if (!self->_model) {
+            error = [NSError errorWithDomain:@"TinyASR.File" code:2
+                userInfo:@{NSLocalizedDescriptionKey:reason[0] ? @(reason) : @"Не удалось загрузить модель."}];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self->_fileWindow orderOut:nil]; self->_fileWindow = nil;
+            self->_fileStatus = nil; self->_fileProgress = nil;
+            if (atomic_load(&self->_fileCancelled)) {
+                self->_resultItem.title = @"Расшифровка отменена";
+                [self state:0]; return;
+            }
+            if (!ok || !result.length) {
+                NSAlert *alert = [[NSAlert alloc] init];
+                alert.messageText = ok ? @"Речь не распознана" : @"Не удалось расшифровать файл";
+                alert.informativeText = error.localizedDescription ?: @"Проверьте файл и выбранный язык распознавания.";
+                [alert runModal]; [self state:0]; return;
+            }
+            self->_lastFileText = [result copy]; self->_lastFileName = [name copy];
+            self->_resultItem.title = @"Расшифровка файла готова";
+            [self saveFile:nil];
+            [self state:0];
+        });
+    });
+}
+- (void)saveFile:(id)sender {
+    (void)sender;
+    if (!_lastFileText.length) return;
+    NSSavePanel *panel = [NSSavePanel savePanel];
+    panel.title = @"Сохранить расшифровку";
+    panel.allowedContentTypes = @[UTTypePlainText];
+    panel.nameFieldStringValue = [(_lastFileName ?: @"Расшифровка") stringByAppendingPathExtension:@"txt"];
+    [NSApp activateIgnoringOtherApps:YES];
+    if ([panel runModal] != NSModalResponseOK || !panel.URL) {
+        _resultItem.title = @"Расшифровка готова · можно сохранить из меню"; return;
+    }
+    NSError *error = nil;
+    if (![_lastFileText writeToURL:panel.URL atomically:YES encoding:NSUTF8StringEncoding error:&error]) {
+        [NSApp presentError:error]; _resultItem.title = @"Не удалось сохранить расшифровку"; return;
+    }
+    _resultItem.title = @"Расшифровка сохранена";
+}
+
 - (void)prepare {
     NSString *language = [_language copy];
     uint32_t threads = (uint32_t)MAX(1, MIN(8, [_prefs integerForKey:@"Threads"]));
@@ -484,16 +607,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     dispatch_async(_worker, ^{
         self->_workerGeneration = generation;
         char err[512] = {0};
-        if (!self->_model) {
-            NSString *base = [[NSBundle mainBundle].resourcePath stringByAppendingPathComponent:@"Models"];
-            if (![[NSFileManager defaultManager] fileExistsAtPath:base]) {
-                base = [NSHomeDirectory() stringByAppendingPathComponent:@"AI/tinyasr-cli"];
-            }
-            NSString *asr = [base stringByAppendingPathComponent:@"en-ru-uk.tzf"];
-            NSString *vad = [base stringByAppendingPathComponent:@"silero_vad.onnx"];
-            self->_model = tinyasr_load_file(asr.fileSystemRepresentation, vad.fileSystemRepresentation, err, sizeof(err));
-
-        }
+        [self loadModel:err length:sizeof(err)];
         if (self->_model) {
             tinyasr_set_threads(self->_model, threads);
             self->_session = tinyasr_session_new(self->_model, language.UTF8String, NULL, 4, 0, err, sizeof(err));
@@ -659,7 +773,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     });
 }
 - (void)quit:(id)sender {
-    if (_state != 0) { _resultItem.title = @"Сначала завершите запись"; return; }
+    if (_state != 0) { _resultItem.title = _state == 4 ? @"Сначала завершите или отмените расшифровку" : @"Сначала завершите запись"; return; }
     [NSApp terminate:nil];
 }
 - (void)applicationWillTerminate:(NSNotification *)note {
