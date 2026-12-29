@@ -37,7 +37,7 @@ done
 
 echo "Сборка TinyASR Dictation..."
 xcrun clang -arch x86_64 -O2 -fobjc-arc -fblocks \
-  -I"$ROOT/include" "$HERE/src/main.m" "$HERE/src/file-transcription.m" "$HERE/src/replacements.m" "$ROOT/target/release/libtinyasr.a" \
+  -I"$ROOT/include" "$HERE/src/main.m" "$HERE/src/file-transcription.m" "$HERE/src/replacements.m" "$HERE/src/history-store.m" "$ROOT/target/release/libtinyasr.a" \
   -framework Cocoa -framework UniformTypeIdentifiers -framework AVFoundation -framework AudioToolbox -framework AudioUnit \
   -framework CoreAudio -framework ServiceManagement -framework Carbon -framework ApplicationServices \
   -framework QuartzCore -framework Security -framework CoreFoundation -lresolv \

@@ -30,5 +30,39 @@ int main(void) {
         if (![[app displayText:@"ТЕСТ_ЗАМЕНЫ."] isEqualToString:@"ТЕСТ_ЗАМЕНЫ."]) return 6;
         [prefs removePersistentDomainForName:@"local.tinyasr.hotkey-test"];
         puts("Остановка записи из меню и при удержании проверена.");
+
+        NSURL *directory = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString] isDirectory:YES];
+        HistoryStore *store = [[HistoryStore alloc] initWithURL:[directory URLByAppendingPathComponent:@"history.json"]];
+        if (![store addText:@"Привет, история" atDate:NSDate.date error:NULL]) return 7;
+        Dictation *historyApp = [Dictation new];
+        [historyApp setValue:prefs forKey:@"prefs"];
+        [historyApp setValue:store forKey:@"history"];
+        [historyApp openHistory:nil];
+        NSTableView *table = [historyApp valueForKey:@"historyTable"];
+        NSButton *saving = [historyApp valueForKey:@"historySaveCheck"];
+        NSSearchField *search = [historyApp valueForKey:@"historySearch"];
+        if (table.numberOfRows != 1 || saving.state != NSControlStateValueOff) return 8;
+        search.stringValue = @"несуществующее слово";
+        [historyApp controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification object:search]];
+        if (table.numberOfRows != 0) return 9;
+        search.stringValue = @"ПРИВЕТ";
+        [historyApp controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification object:search]];
+        if (table.numberOfRows != 1) return 10;
+        [[historyApp valueForKey:@"historyWindow"] close];
+
+        Dictation *record = [Dictation new];
+        [record setValue:prefs forKey:@"prefs"];
+        [record setValue:store forKey:@"history"];
+        [record setValue:ParseReplacements(@"привет = Здравствуйте", NULL) forKey:@"activeRules"];
+        [record setValue:@YES forKey:@"inputInterrupted"];
+        [record deliver:@"Привет"];
+        if (store.entries.count != 1) return 11; // По умолчанию запись истории выключена.
+        [prefs setBool:YES forKey:@"HistoryEnabled"];
+        [record setValue:@YES forKey:@"inputInterrupted"];
+        [record deliver:@"Привет"];
+        if (store.entries.count != 2 || ![store.entries[0][@"text"] isEqualToString:@"Здравствуйте"]) return 12;
+        [prefs removePersistentDomainForName:@"local.tinyasr.hotkey-test"];
+        [NSFileManager.defaultManager removeItemAtURL:directory error:NULL];
+        puts("Окно истории, поиск и сохранение готовой диктовки проверены.");
     }
 }

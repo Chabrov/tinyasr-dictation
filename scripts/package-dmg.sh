@@ -56,7 +56,7 @@ cp "$HERE/THIRD_PARTY_NOTICES.md" "$RES/Licenses/"
 compile_app() {
   local cpu="$1" library="$2" output="$3"
   xcrun clang -arch "$cpu" -mmacosx-version-min=14.0 -O2 -fobjc-arc -fblocks \
-    -I"$ROOT/include" "$HERE/src/main.m" "$HERE/src/file-transcription.m" "$HERE/src/replacements.m" "$library" \
+    -I"$ROOT/include" "$HERE/src/main.m" "$HERE/src/file-transcription.m" "$HERE/src/replacements.m" "$HERE/src/history-store.m" "$library" \
     -framework Cocoa -framework UniformTypeIdentifiers -framework AVFoundation -framework AudioToolbox -framework AudioUnit \
     -framework CoreAudio -framework ServiceManagement -framework Carbon -framework ApplicationServices \
     -framework QuartzCore -framework Security -framework CoreFoundation -lresolv -o "$output"

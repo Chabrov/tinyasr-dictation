@@ -34,6 +34,8 @@ jobs:
         run: bash scripts/test-hotkey.sh
       - name: Проверить словарь замен
         run: bash scripts/test-replacements.sh
+      - name: Проверить историю диктовок
+        run: bash scripts/test-history.sh
       - name: Проверить расшифровку аудиофайла
         env:
           TINYASR_ROOT: ${{ runner.temp }}/tinyasr

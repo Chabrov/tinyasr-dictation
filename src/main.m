@@ -2,6 +2,7 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import "file-transcription.h"
 #import "replacements.h"
+#import "history-store.h"
 #import <AVFoundation/AVFoundation.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
@@ -37,7 +38,7 @@ static NSArray *parseEvents(const char *json) {
     return [value isKindOfClass:NSArray.class] ? value : @[];
 }
 
-@interface Dictation : NSObject <NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate> {
+@interface Dictation : NSObject <NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate> {
     NSStatusItem *_item;
     NSMenuItem *_toggleItem, *_languageItem, *_resultItem;
     NSPanel *_hud;
@@ -46,7 +47,7 @@ static NSArray *parseEvents(const char *json) {
     NSView *_body;
     NSScrollView *_scroll;
     NSTextView *_preview;
-    NSMenuItem *_permissionItem, *_settingsItem, *_fileItem, *_saveFileItem;
+    NSMenuItem *_permissionItem, *_settingsItem, *_fileItem, *_saveFileItem, *_historyItem;
     NSWindow *_fileWindow;
     NSProgressIndicator *_fileProgress;
     NSTextField *_fileStatus;
@@ -54,6 +55,15 @@ static NSArray *parseEvents(const char *json) {
     BOOL _inputInterrupted;
     atomic_bool _fileCancelled;
     NSWindow *_settingsWindow;
+    NSWindow *_historyWindow;
+    NSSearchField *_historySearch;
+    NSTableView *_historyTable;
+    NSButton *_historySaveCheck;
+    NSTextField *_historyStatus;
+    HistoryStore *_history;
+    NSArray<NSDictionary *> *_historyVisible;
+    NSRunningApplication *_historyTarget;
+    AXUIElementRef _historyFocus;
     NSButton *_pasteCheck, *_hudCheck, *_loginCheck, *_autoStopCheck;
     NSPopUpButton *_hotkeyPopup, *_hotkeyModePopup, *_threadsPopup, *_audioPopup, *_heightPopup, *_languagePopup;
     NSTextField *_permissionsLabel, *_settingsStatus, *_permissionGuide;
@@ -110,7 +120,10 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     });
     _prefs = NSUserDefaults.standardUserDefaults;
     [_prefs registerDefaults:@{@"Language":@"ru", @"AutoPaste":@YES, @"ShowHUD":@YES,
-        @"Threads":@4, @"Hotkey":@0, @"HotkeyMode":@"toggle", @"HUDHeight":@320, @"InputUID":@""}];
+        @"Threads":@4, @"Hotkey":@0, @"HotkeyMode":@"toggle", @"HUDHeight":@320, @"InputUID":@"", @"HistoryEnabled":@NO}];
+    NSURL *support = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
+    NSURL *historyURL = [[support URLByAppendingPathComponent:@"TinyASR Dictation" isDirectory:YES] URLByAppendingPathComponent:@"history.json"];
+    _history = [[HistoryStore alloc] initWithURL:historyURL];
     _language = [_prefs stringForKey:@"Language"] ?: @"ru";
     if (![@[@"ru",@"en",@"uk"] containsObject:_language]) _language = @"ru";
     _hotkeyChoice = MAX(0,MIN(3,[_prefs integerForKey:@"Hotkey"]));
@@ -140,6 +153,8 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     _saveFileItem.target = self; _saveFileItem.enabled = NO;
     NSMenuItem *copy = [menu addItemWithTitle:@"Скопировать последний текст" action:@selector(copyLast:) keyEquivalent:@""];
     copy.target = self;
+    _historyItem = [menu addItemWithTitle:@"История диктовок…" action:@selector(openHistory:) keyEquivalent:@""];
+    _historyItem.target = self;
     _permissionItem = [menu addItemWithTitle:@"Разрешить автоматическую вставку…" action:@selector(requestAccessibility:) keyEquivalent:@""];
     _permissionItem.target = self;
     [self updatePermission];
@@ -301,6 +316,9 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
 }
 - (void)windowWillClose:(NSNotification *)notification {
     if (notification.object==_settingsWindow) [self stopPermissionMonitoring];
+    if (notification.object==_historyWindow && _historyFocus) {
+        CFRelease(_historyFocus); _historyFocus = NULL;
+    }
 }
 - (void)openAccessibilitySettings:(id)sender {
     (void)sender;
@@ -485,6 +503,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     _toggleItem.title = titles[s]; _toggleItem.enabled = (s==0 || s==2);
     _languageItem.enabled = (s==0);
     _settingsItem.enabled = (s==0);
+    _historyItem.enabled = (s==0);
     _fileItem.enabled = (s==0);
     _saveFileItem.enabled = (s==0 && _lastFileText.length>0);
     if (s!=0) {
@@ -652,6 +671,186 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
         invalid.informativeText = error;
         [invalid runModal];
     }
+}
+
+static AXUIElementRef focusedElement(pid_t pid) {
+    if (pid <= 0) return NULL;
+    AXUIElementRef application = AXUIElementCreateApplication(pid);
+    CFTypeRef value = NULL;
+    AXError status = AXUIElementCopyAttributeValue(application, kAXFocusedUIElementAttribute, &value);
+    CFRelease(application);
+    if (status != kAXErrorSuccess || !value) return NULL;
+    if (CFGetTypeID(value) != AXUIElementGetTypeID()) { CFRelease(value); return NULL; }
+    return (AXUIElementRef)value;
+}
+
+- (void)reloadHistory {
+    [_history pruneAtDate:NSDate.date error:NULL];
+    _historyVisible = [_history search:_historySearch.stringValue ?: @""];
+    [_historyTable reloadData];
+    [_historyTable deselectAll:nil];
+    _historyStatus.stringValue = [NSString stringWithFormat:@"Записей: %lu · хранение 30 дней", (unsigned long)_historyVisible.count];
+}
+- (void)openHistory:(id)sender {
+    (void)sender;
+    if (_state) return;
+    _historyTarget = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (!_historyTarget || _historyTarget.processIdentifier == NSProcessInfo.processInfo.processIdentifier)
+        _historyTarget = _lastExternalApp;
+    if (_historyFocus) { CFRelease(_historyFocus); _historyFocus = NULL; }
+    if (AXIsProcessTrusted()) _historyFocus = focusedElement(_historyTarget.processIdentifier);
+    if (!_historyWindow) {
+        _historyWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,580,390)
+            styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable
+            backing:NSBackingStoreBuffered defer:NO];
+        _historyWindow.title = @"История диктовок";
+        _historyWindow.releasedWhenClosed = NO;
+        [_historyWindow center];
+        NSView *view = _historyWindow.contentView;
+        _historySaveCheck = [NSButton checkboxWithTitle:@"Сохранять диктовки (30 дней)" target:self action:@selector(toggleHistorySaving:)];
+        _historySaveCheck.frame = NSMakeRect(20,348,350,24); [view addSubview:_historySaveCheck];
+        _historySearch = [[NSSearchField alloc] initWithFrame:NSMakeRect(20,307,540,28)];
+        _historySearch.placeholderString = @"Поиск по тексту";
+        _historySearch.delegate = self; [view addSubview:_historySearch];
+        NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(20,76,540,220)];
+        scroll.hasVerticalScroller = YES;
+        _historyTable = [[NSTableView alloc] initWithFrame:scroll.contentView.bounds];
+        NSTableColumn *date = [[NSTableColumn alloc] initWithIdentifier:@"date"];
+        date.title = @"Дата"; date.width = 130; [_historyTable addTableColumn:date];
+        NSTableColumn *content = [[NSTableColumn alloc] initWithIdentifier:@"text"];
+        content.title = @"Текст"; content.width = 390; [_historyTable addTableColumn:content];
+        _historyTable.dataSource = self; _historyTable.delegate = self;
+        _historyTable.usesAlternatingRowBackgroundColors = YES;
+        _historyTable.target = self; _historyTable.doubleAction = @selector(copyHistory:);
+        scroll.documentView = _historyTable; [view addSubview:scroll];
+        NSButton *copy = [NSButton buttonWithTitle:@"Копировать" target:self action:@selector(copyHistory:)];
+        copy.frame = NSMakeRect(20,35,125,30); [view addSubview:copy];
+        NSButton *replay = [NSButton buttonWithTitle:@"Вставить снова" target:self action:@selector(replayHistory:)];
+        replay.frame = NSMakeRect(150,35,155,30); [view addSubview:replay];
+        NSButton *clear = [NSButton buttonWithTitle:@"Очистить всё…" target:self action:@selector(clearHistory:)];
+        clear.frame = NSMakeRect(415,35,145,30); [view addSubview:clear];
+        _historyStatus = [NSTextField labelWithString:@""];
+        _historyStatus.frame = NSMakeRect(20,10,540,18); [view addSubview:_historyStatus];
+    }
+    _historySaveCheck.state = [_prefs boolForKey:@"HistoryEnabled"] ? NSControlStateValueOn : NSControlStateValueOff;
+    [self reloadHistory];
+    [NSApp activateIgnoringOtherApps:YES];
+    [_historyWindow makeKeyAndOrderFront:nil];
+}
+- (void)toggleHistorySaving:(id)sender {
+    (void)sender;
+    [_prefs setBool:_historySaveCheck.state == NSControlStateValueOn forKey:@"HistoryEnabled"];
+    _historyStatus.stringValue = [_prefs boolForKey:@"HistoryEnabled"] ? @"Сохранение включено" : @"Сохранение выключено; прежние записи остаются до очистки или истечения 30 дней";
+}
+- (void)controlTextDidChange:(NSNotification *)notice {
+    if (notice.object == _historySearch) [self reloadHistory];
+}
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView {
+    return tableView == _historyTable ? (NSInteger)_historyVisible.count : 0;
+}
+- (id)tableView:(NSTableView *)tableView objectValueForTableColumn:(NSTableColumn *)column row:(NSInteger)row {
+    if (tableView != _historyTable || row < 0 || row >= (NSInteger)_historyVisible.count) return @"";
+    NSDictionary *item = _historyVisible[row];
+    if ([column.identifier isEqualToString:@"text"]) return item[@"text"];
+    NSDateFormatter *formatter = [NSDateFormatter new];
+    formatter.dateStyle = NSDateFormatterShortStyle;
+    formatter.timeStyle = NSDateFormatterShortStyle;
+    return [formatter stringFromDate:[NSDate dateWithTimeIntervalSince1970:[item[@"time"] doubleValue]]];
+}
+- (NSString *)selectedHistoryText {
+    NSInteger row = _historyTable.selectedRow;
+    return row >= 0 && row < (NSInteger)_historyVisible.count ? _historyVisible[row][@"text"] : nil;
+}
+- (void)copyHistoryText:(NSString *)value status:(NSString *)status {
+    NSPasteboard *board = NSPasteboard.generalPasteboard;
+    [board clearContents]; [board setString:value forType:NSPasteboardTypeString];
+    _historyStatus.stringValue = status;
+}
+- (void)copyHistory:(id)sender {
+    (void)sender;
+    NSString *value = [self selectedHistoryText];
+    if (value.length) [self copyHistoryText:value status:@"Текст скопирован · вставьте через ⌘V"];
+    else _historyStatus.stringValue = @"Выберите запись в списке";
+}
+- (void)historyPasteFallback:(NSString *)value reason:(NSString *)reason {
+    [self copyHistoryText:value status:reason];
+    [self show:@"История · вставьте через ⌘V" text:value];
+    [self hideLater];
+}
+- (void)replayHistory:(id)sender {
+    (void)sender;
+    NSString *value = [self selectedHistoryText];
+    if (!value.length) { _historyStatus.stringValue = @"Выберите запись в списке"; return; }
+    NSRunningApplication *target = _historyTarget;
+    AXUIElementRef expected = _historyFocus ? (AXUIElementRef)CFRetain(_historyFocus) : NULL;
+    NSUInteger generation = _generation;
+    [_historyWindow orderOut:nil];
+    if (!target || !expected || !AXIsProcessTrusted() ||
+        target.processIdentifier == NSProcessInfo.processInfo.processIdentifier) {
+        if (expected) CFRelease(expected);
+        [self historyPasteFallback:value reason:@"Адресата нельзя проверить · текст скопирован"]; return;
+    }
+    [target activateWithOptions:0];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250*NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        AXUIElementRef currentFocus = focusedElement(target.processIdentifier);
+        NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+        BOOL safe = self->_state == 0 && self->_generation == generation &&
+            front.processIdentifier == target.processIdentifier && currentFocus && CFEqual(expected, currentFocus);
+        if (currentFocus) CFRelease(currentFocus);
+        CFRelease(expected);
+        if (!safe) { [self historyPasteFallback:value reason:@"Окно изменилось · текст скопирован"]; return; }
+        CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+        CGEventRef down = CGEventCreateKeyboardEvent(source, kVK_ANSI_V, true);
+        CGEventRef up = CGEventCreateKeyboardEvent(source, kVK_ANSI_V, false);
+        if (!down || !up) {
+            if (down) CFRelease(down); if (up) CFRelease(up); if (source) CFRelease(source);
+            [self historyPasteFallback:value reason:@"Вставка недоступна · текст скопирован"]; return;
+        }
+        NSPasteboard *board = NSPasteboard.generalPasteboard;
+        NSInteger before = board.changeCount;
+        NSMutableArray *saved = [NSMutableArray array];
+        BOOL complete = YES;
+        for (NSPasteboardItem *item in board.pasteboardItems) {
+            NSPasteboardItem *copy = [NSPasteboardItem new];
+            for (NSString *type in item.types) {
+                NSData *data = [item dataForType:type];
+                if (!data || ![copy setData:data forType:type]) complete = NO;
+            }
+            [saved addObject:copy];
+        }
+        if (!complete || before != board.changeCount) {
+            CFRelease(down); CFRelease(up); if (source) CFRelease(source);
+            [self historyPasteFallback:value reason:@"Буфер обмена изменился · текст скопирован"]; return;
+        }
+        [board clearContents]; [board setString:value forType:NSPasteboardTypeString];
+        NSInteger pasted = board.changeCount;
+        CGEventSetFlags(down, kCGEventFlagMaskCommand);
+        CGEventSetFlags(up, kCGEventFlagMaskCommand);
+        CGEventPost(kCGSessionEventTap, down);
+        CGEventPost(kCGSessionEventTap, up);
+        CFRelease(down); CFRelease(up); if (source) CFRelease(source);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 600*NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            if (board.changeCount != pasted) return;
+            [board clearContents];
+            if (saved.count) [board writeObjects:saved];
+        });
+        self->_historyStatus.stringValue = @"Команда повторной вставки отправлена";
+        [self show:@"История · команда вставки отправлена" text:value];
+        [self hideLater];
+    });
+}
+- (void)clearHistory:(id)sender {
+    (void)sender;
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"Очистить всю историю диктовок?";
+    alert.informativeText = @"Все сохранённые записи будут удалены с этого Mac.";
+    [alert addButtonWithTitle:@"Очистить"];
+    [alert addButtonWithTitle:@"Отменить"];
+    if ([alert runModal] != NSAlertFirstButtonReturn) return;
+    NSError *error = nil;
+    if (![_history clear:&error]) { [NSApp presentError:error]; return; }
+    [self reloadHistory];
+    _historyStatus.stringValue = @"История очищена";
 }
 - (void)openAudioFile:(id)sender {
     (void)sender;
@@ -931,6 +1130,11 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
 - (void)deliver:(NSString *)result {
     result = ApplyReplacements(result, _activeRules);
     [self state:0];
+    if (result.length && [_prefs boolForKey:@"HistoryEnabled"]) {
+        NSError *historyError = nil;
+        if (![_history addText:result atDate:NSDate.date error:&historyError])
+            NSLog(@"Не удалось сохранить историю диктовок: %@", historyError);
+    }
     if (_inputInterrupted) {
         _inputInterrupted = NO;
         if (result.length) _last = result;
@@ -1022,6 +1226,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     [NSApp terminate:nil];
 }
 - (void)applicationWillTerminate:(NSNotification *)note {
+    if (_historyFocus) CFRelease(_historyFocus);
     [self stopPermissionMonitoring];
     if (_hotkey) UnregisterEventHotKey(_hotkey);
     if (_handler) RemoveEventHandler(_handler);
