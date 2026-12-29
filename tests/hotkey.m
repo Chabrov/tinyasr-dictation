@@ -38,6 +38,9 @@ int main(void) {
         [historyApp setValue:prefs forKey:@"prefs"];
         [historyApp setValue:store forKey:@"history"];
         [historyApp openHistory:nil];
+        NSRunningApplication *newTarget = NSRunningApplication.currentApplication;
+        [historyApp setValue:newTarget forKey:@"lastExternalApp"];
+        if ([historyApp historyReplayTarget] != newTarget) return 13;
         NSTableView *table = [historyApp valueForKey:@"historyTable"];
         NSButton *saving = [historyApp valueForKey:@"historySaveCheck"];
         NSSearchField *search = [historyApp valueForKey:@"historySearch"];

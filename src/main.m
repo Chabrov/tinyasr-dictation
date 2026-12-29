@@ -63,7 +63,6 @@ static NSArray *parseEvents(const char *json) {
     HistoryStore *_history;
     NSArray<NSDictionary *> *_historyVisible;
     NSRunningApplication *_historyTarget;
-    AXUIElementRef _historyFocus;
     NSButton *_pasteCheck, *_hudCheck, *_loginCheck, *_autoStopCheck;
     NSPopUpButton *_hotkeyPopup, *_hotkeyModePopup, *_threadsPopup, *_audioPopup, *_heightPopup, *_languagePopup;
     NSTextField *_permissionsLabel, *_settingsStatus, *_permissionGuide;
@@ -316,9 +315,6 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
 }
 - (void)windowWillClose:(NSNotification *)notification {
     if (notification.object==_settingsWindow) [self stopPermissionMonitoring];
-    if (notification.object==_historyWindow && _historyFocus) {
-        CFRelease(_historyFocus); _historyFocus = NULL;
-    }
 }
 - (void)openAccessibilitySettings:(id)sender {
     (void)sender;
@@ -673,17 +669,6 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     }
 }
 
-static AXUIElementRef focusedElement(pid_t pid) {
-    if (pid <= 0) return NULL;
-    AXUIElementRef application = AXUIElementCreateApplication(pid);
-    CFTypeRef value = NULL;
-    AXError status = AXUIElementCopyAttributeValue(application, kAXFocusedUIElementAttribute, &value);
-    CFRelease(application);
-    if (status != kAXErrorSuccess || !value) return NULL;
-    if (CFGetTypeID(value) != AXUIElementGetTypeID()) { CFRelease(value); return NULL; }
-    return (AXUIElementRef)value;
-}
-
 - (void)reloadHistory {
     [_history pruneAtDate:NSDate.date error:NULL];
     _historyVisible = [_history search:_historySearch.stringValue ?: @""];
@@ -697,8 +682,6 @@ static AXUIElementRef focusedElement(pid_t pid) {
     _historyTarget = NSWorkspace.sharedWorkspace.frontmostApplication;
     if (!_historyTarget || _historyTarget.processIdentifier == NSProcessInfo.processInfo.processIdentifier)
         _historyTarget = _lastExternalApp;
-    if (_historyFocus) { CFRelease(_historyFocus); _historyFocus = NULL; }
-    if (AXIsProcessTrusted()) _historyFocus = focusedElement(_historyTarget.processIdentifier);
     if (!_historyWindow) {
         _historyWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,580,390)
             styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable
@@ -777,27 +760,25 @@ static AXUIElementRef focusedElement(pid_t pid) {
     [self show:@"История · вставьте через ⌘V" text:value];
     [self hideLater];
 }
+- (NSRunningApplication *)historyReplayTarget {
+    return _lastExternalApp ?: _historyTarget;
+}
 - (void)replayHistory:(id)sender {
     (void)sender;
     NSString *value = [self selectedHistoryText];
     if (!value.length) { _historyStatus.stringValue = @"Выберите запись в списке"; return; }
-    NSRunningApplication *target = _historyTarget;
-    AXUIElementRef expected = _historyFocus ? (AXUIElementRef)CFRetain(_historyFocus) : NULL;
+    NSRunningApplication *target = [self historyReplayTarget];
     NSUInteger generation = _generation;
     [_historyWindow orderOut:nil];
-    if (!target || !expected || !AXIsProcessTrusted() ||
+    if (!target || !AXIsProcessTrusted() ||
         target.processIdentifier == NSProcessInfo.processInfo.processIdentifier) {
-        if (expected) CFRelease(expected);
         [self historyPasteFallback:value reason:@"Адресата нельзя проверить · текст скопирован"]; return;
     }
     [target activateWithOptions:0];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250*NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        AXUIElementRef currentFocus = focusedElement(target.processIdentifier);
         NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
         BOOL safe = self->_state == 0 && self->_generation == generation &&
-            front.processIdentifier == target.processIdentifier && currentFocus && CFEqual(expected, currentFocus);
-        if (currentFocus) CFRelease(currentFocus);
-        CFRelease(expected);
+            front.processIdentifier == target.processIdentifier;
         if (!safe) { [self historyPasteFallback:value reason:@"Окно изменилось · текст скопирован"]; return; }
         CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
         CGEventRef down = CGEventCreateKeyboardEvent(source, kVK_ANSI_V, true);
@@ -1226,7 +1207,6 @@ static AXUIElementRef focusedElement(pid_t pid) {
     [NSApp terminate:nil];
 }
 - (void)applicationWillTerminate:(NSNotification *)note {
-    if (_historyFocus) CFRelease(_historyFocus);
     [self stopPermissionMonitoring];
     if (_hotkey) UnregisterEventHotKey(_hotkey);
     if (_handler) RemoveEventHandler(_handler);
