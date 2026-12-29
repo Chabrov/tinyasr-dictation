@@ -1,6 +1,7 @@
 #import <Cocoa/Cocoa.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import "file-transcription.h"
+#import "replacements.h"
 #import <AVFoundation/AVFoundation.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
@@ -306,10 +307,13 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
         _settingsWindow.delegate=self;
         _settingsWindow.releasedWhenClosed=NO; [_settingsWindow center];
         NSView *v=_settingsWindow.contentView;
-        NSTextField *heading=[self label:@"Основные настройки" frame:NSMakeRect(24,650,510,28) view:v];
-        NSButton *termsButton = [NSButton buttonWithTitle:@"Имена и термины…" target:self action:@selector(editTerms:)];
-        termsButton.frame = NSMakeRect(337,647,201,32);
+        NSTextField *heading=[self label:@"Основные настройки" frame:NSMakeRect(24,650,245,28) view:v];
+        NSButton *termsButton = [NSButton buttonWithTitle:@"Термины…" target:self action:@selector(editTerms:)];
+        termsButton.frame = NSMakeRect(280,647,125,32);
         [v addSubview:termsButton];
+        NSButton *replacementsButton = [NSButton buttonWithTitle:@"Замены…" target:self action:@selector(editReplacements:)];
+        replacementsButton.frame = NSMakeRect(410,647,128,32);
+        [v addSubview:replacementsButton];
         heading.font=[NSFont systemFontOfSize:19 weight:NSFontWeightSemibold];
         _pasteCheck=[self check:@"Автоматически вставлять распознанный текст" frame:NSMakeRect(24,615,512,24) view:v];
         _hudCheck=[self check:@"Показывать окно диктовки и расшифровку" frame:NSMakeRect(24,586,512,24) view:v];
@@ -596,6 +600,33 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     [alert addButtonWithTitle:@"Отменить"];
     if ([alert runModal] == NSAlertFirstButtonReturn) [_prefs setObject:editor.string forKey:@"Terms"];
 }
+- (void)editReplacements:(id)sender {
+    (void)sender;
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"Словарь замен";
+    alert.informativeText = @"Одна пара на строку: постгря → PostgreSQL. Применяется к готовому тексту; регистр исходного слова не учитывается.";
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0,0,390,180)];
+    scroll.hasVerticalScroller = YES;
+    NSTextView *editor = [[NSTextView alloc] initWithFrame:scroll.contentView.bounds];
+    editor.richText = NO;
+    editor.string = [_prefs stringForKey:@"Replacements"] ?: @"";
+    scroll.documentView = editor;
+    alert.accessoryView = scroll;
+    alert.window.initialFirstResponder = editor;
+    [alert addButtonWithTitle:@"Сохранить"];
+    [alert addButtonWithTitle:@"Отменить"];
+    while ([alert runModal] == NSAlertFirstButtonReturn) {
+        NSString *error = nil;
+        if (ParseReplacements(editor.string, &error)) {
+            [_prefs setObject:editor.string forKey:@"Replacements"];
+            return;
+        }
+        NSAlert *invalid = [NSAlert new];
+        invalid.messageText = @"Проверьте словарь замен";
+        invalid.informativeText = error;
+        [invalid runModal];
+    }
+}
 - (void)openAudioFile:(id)sender {
     (void)sender;
     if (_state) return;
@@ -657,8 +688,9 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
                 alert.informativeText = error.localizedDescription ?: @"Проверьте файл и выбранный язык распознавания.";
                 [alert runModal]; [self state:0]; return;
             }
-            self->_lastSRT = subtitles;
-            self->_lastFileText = [result copy]; self->_lastFileName = [name copy];
+            NSArray *rules = ParseReplacements([self->_prefs stringForKey:@"Replacements"], NULL);
+            self->_lastSRT = ApplyReplacementsToSRT(subtitles, rules);
+            self->_lastFileText = ApplyReplacements(result, rules); self->_lastFileName = [name copy];
             self->_resultItem.title = @"Расшифровка файла готова";
             [self saveFile:nil];
             [self state:0];
@@ -867,6 +899,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     });
 }
 - (void)deliver:(NSString *)result {
+    result = ApplyReplacements(result, ParseReplacements([_prefs stringForKey:@"Replacements"], NULL));
     [self state:0];
     if (_inputInterrupted) {
         _inputInterrupted = NO;
