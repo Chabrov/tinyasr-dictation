@@ -42,6 +42,7 @@ static NSArray *parseEvents(const char *json) {
     NSMenuItem *_toggleItem, *_languageItem, *_resultItem;
     NSPanel *_hud;
     NSTextField *_heading;
+    NSButton *_stopButton;
     NSView *_body;
     NSScrollView *_scroll;
     NSTextView *_preview;
@@ -60,6 +61,7 @@ static NSArray *parseEvents(const char *json) {
     NSUserDefaults *_prefs;
     NSInteger _hotkeyChoice;
     BOOL _heldHotkey;
+    BOOL _startedByHotkey;
     AVAudioEngine *_engine;
     AVAudioConverter *_converter;
     AVAudioFormat *_inputFormat, *_outputFormat;
@@ -156,6 +158,9 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     _heading.font = [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
     _heading.textColor = [NSColor colorWithRed:0.42 green:0.91 blue:0.68 alpha:1];
     _heading.frame = NSMakeRect(20,93,450,24);
+    _stopButton = [NSButton buttonWithTitle:@"Стоп" target:self action:@selector(toggle:)];
+    _stopButton.frame = NSMakeRect(386,89,82,30);
+    _stopButton.hidden = YES;
     _scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(20,16,450,65)];
     _scroll.drawsBackground = NO;
     _scroll.borderType = NSNoBorder;
@@ -179,7 +184,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     _preview.textContainer.containerSize = NSMakeSize(436,CGFLOAT_MAX);
     _preview.maxSize = NSMakeSize(436,CGFLOAT_MAX);
     _scroll.documentView = _preview;
-    [_body addSubview:_heading]; [_body addSubview:_scroll]; _hud.contentView = _body;
+    [_body addSubview:_heading]; [_body addSubview:_stopButton]; [_body addSubview:_scroll]; _hud.contentView = _body;
 
     NSRunningApplication *initial = NSWorkspace.sharedWorkspace.frontmostApplication;
     if (initial && initial.processIdentifier != NSProcessInfo.processInfo.processIdentifier) _lastExternalApp = initial;
@@ -425,7 +430,8 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     CGFloat h = viewH + 70;
     [_hud setFrame:NSMakeRect(NSMidX(f)-245,NSMaxY(f)-h-20,490,h) display:YES];
     _body.frame = NSMakeRect(0,0,490,h);
-    _heading.frame = NSMakeRect(20,h-38,450,24);
+    _heading.frame = NSMakeRect(20,h-38,350,24);
+    _stopButton.frame = NSMakeRect(386,h-42,82,30);
     _scroll.frame = NSMakeRect(20,16,450,viewH);
     [_preview setFrameSize:NSMakeSize(436,MAX(full,viewH))];
     [_preview scrollRangeToVisible:NSMakeRange(value.length,0)];
@@ -455,6 +461,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
 }
 - (void)state:(NSInteger)s {
     _state = s;
+    _stopButton.hidden = s != 2;
     BOOL hold = [[_prefs stringForKey:@"HotkeyMode"] isEqualToString:@"hold"];
     NSArray *titles = @[hold ? [NSString stringWithFormat:@"Удерживайте %@ для диктовки",[self hotkeyName]]
                             : [NSString stringWithFormat:@"Начать диктовку (%@)",[self hotkeyName]],
@@ -505,6 +512,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     }
     if (pressed) {
         if (_heldHotkey) return; // Игнорировать повторное событие при удержании.
+        if (_state == 2 && !_startedByHotkey) { [self stop]; return; }
         if (_state != 0) return;
         _heldHotkey = YES;
         [self toggle:nil];
@@ -528,6 +536,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
 - (void)toggle:(id)sender {
     if (_state == 2) { [self stop]; return; }
     if (_state != 0) return;
+    _startedByHotkey = sender == nil && _heldHotkey;
     _generation++;
     _target = NSWorkspace.sharedWorkspace.frontmostApplication;
     if (!_target || _target.processIdentifier == NSProcessInfo.processInfo.processIdentifier)
@@ -793,7 +802,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     [self state:2];
     _resultItem.title = @"Запись с микрофона";
     NSString *hint = [[_prefs stringForKey:@"HotkeyMode"] isEqualToString:@"hold"]
-        ? @"отпустите клавишу для остановки"
+        ? (_startedByHotkey ? @"отпустите клавишу для остановки" : @"нажмите Стоп для остановки")
         : [NSString stringWithFormat:@"%@ для остановки",[self hotkeyName]];
     [self show:[NSString stringWithFormat:@"● Запись · %@",hint] text:@"Говорите…"];
 }
