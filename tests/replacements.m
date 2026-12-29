@@ -18,6 +18,9 @@ int main(void) {
         check(ApplyReplacements(@"постгря", rules), @"PostgreSQL");
         check(ApplyReplacementsToSRT(@"1\n00:00:01,000 --> 00:00:02,000\nпостгря\n", rules),
               @"1\n00:00:01,000 --> 00:00:02,000\nPostgreSQL\n");
+        NSArray *easy = ParseReplacements(@"привет = ТЕСТ_ЗАМЕНЫ\nрегбиз -> RegBiz", &error);
+        if (!easy || error) abort();
+        check(ApplyReplacements(@"Привет, регбиз.", easy), @"ТЕСТ_ЗАМЕНЫ, RegBiz.");
         if (ParseReplacements(@"постгря → А\nПОСТГРЯ → Б", &error) || !error.length) abort();
         error = nil;
         if (ParseReplacements(@"неверная строка", &error) || !error.length) abort();

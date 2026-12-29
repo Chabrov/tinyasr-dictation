@@ -92,6 +92,15 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
 @implementation Dictation
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     (void)note;
+    NSMenu *mainMenu = [NSMenu new];
+    NSMenuItem *editItem = [mainMenu addItemWithTitle:@"Правка" action:nil keyEquivalent:@""];
+    NSMenu *editMenu = [NSMenu new];
+    [editMenu addItemWithTitle:@"Вырезать" action:@selector(cut:) keyEquivalent:@"x"];
+    [editMenu addItemWithTitle:@"Скопировать" action:@selector(copy:) keyEquivalent:@"c"];
+    [editMenu addItemWithTitle:@"Вставить" action:@selector(paste:) keyEquivalent:@"v"];
+    [editMenu addItemWithTitle:@"Выбрать всё" action:@selector(selectAll:) keyEquivalent:@"a"];
+    editItem.submenu = editMenu;
+    NSApp.mainMenu = mainMenu;
     _worker = dispatch_queue_create("local.tinyasr.recognition", DISPATCH_QUEUE_SERIAL);
     dispatch_async(_worker, ^{
         char reason[512] = {0};
@@ -613,7 +622,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     (void)sender;
     NSAlert *alert = [NSAlert new];
     alert.messageText = @"Словарь замен";
-    alert.informativeText = @"Одна пара на строку: постгря → PostgreSQL. Применяется к готовому тексту; регистр исходного слова не учитывается.";
+    alert.informativeText = @"Одна пара на строку: постгря = PostgreSQL. Можно также использовать → или ->. Замены применяются к готовому тексту.";
     NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0,0,390,180)];
     scroll.hasVerticalScroller = YES;
     NSTextView *editor = [[NSTextView alloc] initWithFrame:scroll.contentView.bounds];

@@ -8,13 +8,19 @@ NSArray<NSDictionary<NSString *, NSString *> *> *ParseReplacements(NSString *sou
     for (NSUInteger i = 0; i < lines.count; i++) {
         NSString *line = [lines[i] stringByTrimmingCharactersInSet:space];
         if (!line.length) continue;
-        NSRange arrow = [line rangeOfString:@"→"];
-        if (arrow.location == NSNotFound) {
-            if (error) *error = [NSString stringWithFormat:@"Строка %lu: укажите пару через →.", (unsigned long)i + 1];
+        NSRange separator = NSMakeRange(NSNotFound, 0);
+        for (NSString *candidate in @[@"→", @"->", @"="]) {
+            NSRange found = [line rangeOfString:candidate];
+            if (found.location != NSNotFound &&
+                (separator.location == NSNotFound || found.location < separator.location))
+                separator = found;
+        }
+        if (separator.location == NSNotFound) {
+            if (error) *error = [NSString stringWithFormat:@"Строка %lu: укажите пару через =, → или ->.", (unsigned long)i + 1];
             return nil;
         }
-        NSString *from = [[line substringToIndex:arrow.location] stringByTrimmingCharactersInSet:space];
-        NSString *to = [[line substringFromIndex:NSMaxRange(arrow)] stringByTrimmingCharactersInSet:space];
+        NSString *from = [[line substringToIndex:separator.location] stringByTrimmingCharactersInSet:space];
+        NSString *to = [[line substringFromIndex:NSMaxRange(separator)] stringByTrimmingCharactersInSet:space];
         if (!from.length || !to.length) {
             if (error) *error = [NSString stringWithFormat:@"Строка %lu: обе части пары должны быть заполнены.", (unsigned long)i + 1];
             return nil;
