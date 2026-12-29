@@ -70,6 +70,8 @@ static NSArray *parseEvents(const char *json) {
     tinyasr_session *_session;
     NSMutableString *_committed;
     NSString *_draft, *_language, *_last;
+    NSString *_lastRawPreview;
+    NSArray<NSDictionary<NSString *, NSString *> *> *_activeRules;
     NSRunningApplication *_target, *_lastExternalApp;
     EventHotKeyRef _hotkey;
     EventHandlerRef _handler;
@@ -426,8 +428,12 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     _permissionItem.title = AXIsProcessTrusted() ?
         @"Автовставка: разрешена ✓" : @"Автовставка: разрешить доступ…";
 }
-- (void)setPreview:(NSString *)text {
+- (NSString *)displayText:(NSString *)text {
     NSString *value = text ?: @"";
+    return _state == 2 ? ApplyReplacements(value, _activeRules) : value;
+}
+- (void)setPreview:(NSString *)text {
+    NSString *value = [self displayText:text];
     NSFont *font = [NSFont systemFontOfSize:15];
     NSDictionary *attrs = @{NSFontAttributeName:font, NSForegroundColorAttributeName:NSColor.whiteColor};
     [_preview.textStorage setAttributedString:[[NSAttributedString alloc] initWithString:value attributes:attrs]];
@@ -546,6 +552,8 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     if (_state == 2) { [self stop]; return; }
     if (_state != 0) return;
     _startedByHotkey = sender == nil && _heldHotkey;
+    _activeRules = ParseReplacements([_prefs stringForKey:@"Replacements"], NULL);
+    _lastRawPreview = nil;
     _generation++;
     _target = NSWorkspace.sharedWorkspace.frontmostApplication;
     if (!_target || _target.processIdentifier == NSProcessInfo.processInfo.processIdentifier)
@@ -845,7 +853,11 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
             NSMutableString *display = [_committed mutableCopy]; appendText(display, _draft);
             NSString *snapshot = [display copy];
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (self->_state == 2 && self->_generation == g && snapshot.length) [self setPreview:snapshot];
+                if (self->_state == 2 && self->_generation == g && snapshot.length &&
+                    ![snapshot isEqualToString:self->_lastRawPreview]) {
+                    self->_lastRawPreview = snapshot;
+                    [self setPreview:snapshot];
+                }
             });
         }
     }
@@ -917,7 +929,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     });
 }
 - (void)deliver:(NSString *)result {
-    result = ApplyReplacements(result, ParseReplacements([_prefs stringForKey:@"Replacements"], NULL));
+    result = ApplyReplacements(result, _activeRules);
     [self state:0];
     if (_inputInterrupted) {
         _inputInterrupted = NO;
