@@ -53,11 +53,12 @@ static NSArray *parseEvents(const char *json) {
     atomic_bool _fileCancelled;
     NSWindow *_settingsWindow;
     NSButton *_pasteCheck, *_hudCheck, *_loginCheck, *_autoStopCheck;
-    NSPopUpButton *_hotkeyPopup, *_threadsPopup, *_audioPopup, *_heightPopup, *_languagePopup;
+    NSPopUpButton *_hotkeyPopup, *_hotkeyModePopup, *_threadsPopup, *_audioPopup, *_heightPopup, *_languagePopup;
     NSTextField *_permissionsLabel, *_settingsStatus, *_permissionGuide;
     NSTimer *_permissionTimer;
     NSUserDefaults *_prefs;
     NSInteger _hotkeyChoice;
+    BOOL _heldHotkey;
     AVAudioEngine *_engine;
     AVAudioConverter *_converter;
     AVAudioFormat *_inputFormat, *_outputFormat;
@@ -74,12 +75,14 @@ static NSArray *parseEvents(const char *json) {
     BOOL _workerAutoStop;
 }
 - (void)toggle:(id)sender;
+- (void)hotkeyEvent:(BOOL)pressed;
 @end
 
 static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *data) {
-    (void)next; (void)event;
+    (void)next;
     Dictation *app = (__bridge Dictation *)data;
-    dispatch_async(dispatch_get_main_queue(), ^{ [app toggle:nil]; });
+    BOOL pressed = GetEventKind(event) == kEventHotKeyPressed;
+    dispatch_async(dispatch_get_main_queue(), ^{ [app hotkeyEvent:pressed]; });
     return noErr;
 }
 
@@ -93,7 +96,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     });
     _prefs = NSUserDefaults.standardUserDefaults;
     [_prefs registerDefaults:@{@"Language":@"ru", @"AutoPaste":@YES, @"ShowHUD":@YES,
-        @"Threads":@4, @"Hotkey":@0, @"HUDHeight":@320, @"InputUID":@""}];
+        @"Threads":@4, @"Hotkey":@0, @"HotkeyMode":@"toggle", @"HUDHeight":@320, @"InputUID":@""}];
     _language = [_prefs stringForKey:@"Language"] ?: @"ru";
     if (![@[@"ru",@"en",@"uk"] containsObject:_language]) _language = @"ru";
     _hotkeyChoice = MAX(0,MIN(3,[_prefs integerForKey:@"Hotkey"]));
@@ -182,8 +185,9 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     [[NSWorkspace sharedWorkspace].notificationCenter addObserver:self
         selector:@selector(activeAppChanged:) name:NSWorkspaceDidActivateApplicationNotification object:nil];
 
-    EventTypeSpec spec = {kEventClassKeyboard, kEventHotKeyPressed};
-    OSStatus install = InstallApplicationEventHandler(hotkeyHandler, 1, &spec,
+    EventTypeSpec specs[] = {{kEventClassKeyboard, kEventHotKeyPressed},
+        {kEventClassKeyboard, kEventHotKeyReleased}};
+    OSStatus install = InstallApplicationEventHandler(hotkeyHandler, 2, specs,
         (__bridge void *)self, &_handler);
     if (install != noErr || ![self registerHotkey:_hotkeyChoice])
         _resultItem.title = @"Горячая клавиша занята — используйте меню";
@@ -203,7 +207,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     if (RegisterEventHotKey(keys[choice], modifiers[choice], ident,
         GetApplicationEventTarget(), 0, &newKey) != noErr) return NO;
     if (_hotkey) UnregisterEventHotKey(_hotkey);
-    _hotkey = newKey; _hotkeyChoice = choice;
+    _hotkey = newKey; _hotkeyChoice = choice; _heldHotkey = NO;
     _item.button.toolTip = [@"TinyASR Dictation · " stringByAppendingString:[self hotkeyName]];
     return YES;
 }
@@ -296,23 +300,26 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
 - (void)openSettings:(id)sender {
     if (_state) return;
     if (!_settingsWindow) {
-        _settingsWindow=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,560,650)
+        _settingsWindow=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,560,693)
             styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
         _settingsWindow.title=@"TinyASR Dictation — Настройки";
         _settingsWindow.delegate=self;
         _settingsWindow.releasedWhenClosed=NO; [_settingsWindow center];
         NSView *v=_settingsWindow.contentView;
-        NSTextField *heading=[self label:@"Основные настройки" frame:NSMakeRect(24,607,510,28) view:v];
+        NSTextField *heading=[self label:@"Основные настройки" frame:NSMakeRect(24,650,510,28) view:v];
         NSButton *termsButton = [NSButton buttonWithTitle:@"Имена и термины…" target:self action:@selector(editTerms:)];
-        termsButton.frame = NSMakeRect(337,604,201,32);
+        termsButton.frame = NSMakeRect(337,647,201,32);
         [v addSubview:termsButton];
         heading.font=[NSFont systemFontOfSize:19 weight:NSFontWeightSemibold];
-        _pasteCheck=[self check:@"Автоматически вставлять распознанный текст" frame:NSMakeRect(24,572,512,24) view:v];
-        _hudCheck=[self check:@"Показывать окно диктовки и расшифровку" frame:NSMakeRect(24,543,512,24) view:v];
-        _loginCheck=[self check:@"Запускать при входе в систему" frame:NSMakeRect(24,514,512,24) view:v];
-        _autoStopCheck=[self check:@"Автостоп после завершения фразы" frame:NSMakeRect(24,487,510,24) view:v];
-        [self label:@"Горячая клавиша" frame:NSMakeRect(24,468,210,22) view:v];
-        _hotkeyPopup=[self popup:[self hotkeyNames] frame:NSMakeRect(244,464,288,30) view:v];
+        _pasteCheck=[self check:@"Автоматически вставлять распознанный текст" frame:NSMakeRect(24,615,512,24) view:v];
+        _hudCheck=[self check:@"Показывать окно диктовки и расшифровку" frame:NSMakeRect(24,586,512,24) view:v];
+        _loginCheck=[self check:@"Запускать при входе в систему" frame:NSMakeRect(24,557,512,24) view:v];
+        _autoStopCheck=[self check:@"Автостоп после завершения фразы" frame:NSMakeRect(24,530,510,24) view:v];
+        [self label:@"Горячая клавиша" frame:NSMakeRect(24,511,210,22) view:v];
+        _hotkeyPopup=[self popup:[self hotkeyNames] frame:NSMakeRect(244,507,288,30) view:v];
+        [self label:@"Режим клавиши" frame:NSMakeRect(24,468,210,22) view:v];
+        _hotkeyModePopup=[self popup:@[@"Нажать для начала и остановки", @"Удерживать для записи"]
+            frame:NSMakeRect(244,464,288,30) view:v];
         [self label:@"Микрофон" frame:NSMakeRect(24,425,210,22) view:v];
         _audioPopup=[self popup:@[] frame:NSMakeRect(244,421,288,30) view:v];
         [self label:@"Язык распознавания" frame:NSMakeRect(24,382,210,22) view:v];
@@ -339,6 +346,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     _pasteCheck.state=[_prefs boolForKey:@"AutoPaste"]?NSControlStateValueOn:NSControlStateValueOff;
     _hudCheck.state=[_prefs boolForKey:@"ShowHUD"]?NSControlStateValueOn:NSControlStateValueOff;
     [_hotkeyPopup selectItemAtIndex:_hotkeyChoice];
+    [_hotkeyModePopup selectItemAtIndex:[[_prefs stringForKey:@"HotkeyMode"] isEqualToString:@"hold"] ? 1 : 0];
     for (NSUInteger i=0; i<_languageItem.submenu.itemArray.count; i++) {
         if ([_languageItem.submenu.itemArray[i].representedObject isEqual:_language])
             [_languagePopup selectItemAtIndex:(NSInteger)i];
@@ -367,6 +375,8 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     [_prefs setBool:_autoStopCheck.state==NSControlStateValueOn forKey:@"AutoStop"];
     [_prefs setBool:_pasteCheck.state==NSControlStateValueOn forKey:@"AutoPaste"];
     [_prefs setBool:_hudCheck.state==NSControlStateValueOn forKey:@"ShowHUD"];
+    [_prefs setObject:_hotkeyModePopup.indexOfSelectedItem==1 ? @"hold" : @"toggle" forKey:@"HotkeyMode"];
+    if (sender==_hotkeyModePopup) { _heldHotkey=NO; [self state:0]; }
     [_prefs setInteger:_threadsPopup.selectedItem.title.integerValue forKey:@"Threads"];
     [_prefs setInteger:_heightPopup.selectedItem.title.integerValue forKey:@"HUDHeight"];
     [_prefs setObject:_audioPopup.selectedItem.representedObject?:@"" forKey:@"InputUID"];
@@ -441,7 +451,11 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
 }
 - (void)state:(NSInteger)s {
     _state = s;
-    NSArray *titles = @[[NSString stringWithFormat:@"Начать диктовку (%@)",[self hotkeyName]], @"Подготовка…", [NSString stringWithFormat:@"Завершить диктовку (%@)",[self hotkeyName]], @"Распознавание…", @"Расшифровка файла…"];
+    BOOL hold = [[_prefs stringForKey:@"HotkeyMode"] isEqualToString:@"hold"];
+    NSArray *titles = @[hold ? [NSString stringWithFormat:@"Удерживайте %@ для диктовки",[self hotkeyName]]
+                            : [NSString stringWithFormat:@"Начать диктовку (%@)",[self hotkeyName]],
+        @"Подготовка…", hold ? @"Завершить диктовку" : [NSString stringWithFormat:@"Завершить диктовку (%@)",[self hotkeyName]],
+        @"Распознавание…", @"Расшифровка файла…"];
     _toggleItem.title = titles[s]; _toggleItem.enabled = (s==0 || s==2);
     _languageItem.enabled = (s==0);
     _settingsItem.enabled = (s==0);
@@ -480,6 +494,33 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     [self show:@"TinyASR · ошибка" text:message];
     [self hideLater];
 }
+- (void)hotkeyEvent:(BOOL)pressed {
+    if (![[_prefs stringForKey:@"HotkeyMode"] isEqualToString:@"hold"]) {
+        if (pressed) [self toggle:nil];
+        return;
+    }
+    if (pressed) {
+        if (_heldHotkey) return; // Игнорировать повторное событие при удержании.
+        if (_state != 0) return;
+        _heldHotkey = YES;
+        [self toggle:nil];
+        return;
+    }
+    if (!_heldHotkey) return;
+    _heldHotkey = NO;
+    if (_state == 2) { [self stop]; return; }
+    if (_state == 1) {
+        // Короткое нажатие во время выдачи разрешения или загрузки модели.
+        _generation++;
+        [self state:0];
+        _resultItem.title = @"Запись отменена: клавиша отпущена до запуска микрофона";
+        [_hud orderOut:nil];
+        dispatch_async(_worker, ^{
+            if (self->_session) tinyasr_session_free(self->_session);
+            self->_session = NULL;
+        });
+    }
+}
 - (void)toggle:(id)sender {
     if (_state == 2) { [self stop]; return; }
     if (_state != 0) return;
@@ -495,8 +536,10 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     if (auth == AVAuthorizationStatusDenied || auth == AVAuthorizationStatusRestricted) {
         [self fail:@"Разрешите микрофон: Настройки → Конфиденциальность → Микрофон."]; return;
     }
+    NSUInteger generation = _generation;
     [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (self->_state != 1 || self->_generation != generation) return;
             if (granted) [self prepare];
             else [self fail:@"Нет разрешения на использование микрофона."];
         });
@@ -667,10 +710,14 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
         if (self->_session && terms.length) tinyasr_session_set_context(self->_session, terms.UTF8String, NULL, NULL, 0);
         if (!self->_session) {
             NSString *message = [NSString stringWithUTF8String:err] ?: @"Ошибка загрузки модели";
-            dispatch_async(dispatch_get_main_queue(), ^{ [self fail:message]; }); return;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self->_state == 1 && self->_generation == generation) [self fail:message];
+            }); return;
         }
         self->_committed = [NSMutableString string]; self->_draft = @"";
-        dispatch_async(dispatch_get_main_queue(), ^{ [self startCapture]; });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self->_state == 1 && self->_generation == generation) [self startCapture];
+        });
     });
 }
 - (void)startCapture {
@@ -713,7 +760,10 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
         name:AVAudioEngineConfigurationChangeNotification object:_engine];
     [self state:2];
     _resultItem.title = @"Запись с микрофона";
-    [self show:[NSString stringWithFormat:@"● Запись · %@ для остановки",[self hotkeyName]] text:@"Говорите…"];
+    NSString *hint = [[_prefs stringForKey:@"HotkeyMode"] isEqualToString:@"hold"]
+        ? @"отпустите клавишу для остановки"
+        : [NSString stringWithFormat:@"%@ для остановки",[self hotkeyName]];
+    [self show:[NSString stringWithFormat:@"● Запись · %@",hint] text:@"Говорите…"];
 }
 - (void)captureFailed:(NSString *)message {
     [_engine stop]; _engine = nil;

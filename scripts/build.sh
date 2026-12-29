@@ -23,6 +23,7 @@ trap 'rm -rf "$BUILD"' EXIT
 BUNDLE="$BUILD/TinyASR Dictation.app"
 mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources" "$BUILD/TinyASR.iconset"
 mkdir -p "$BUNDLE/Contents/Resources/Models"
+cp "$MODELS/en-ru-uk.tzf" "$MODELS/silero_vad.onnx" "$BUNDLE/Contents/Resources/Models/"
 for extra in tinylid.bin tinypar.tpar; do
   gzip -dc "$ROOT/models/$extra.gz" > "$BUNDLE/Contents/Resources/Models/$extra"
 done
