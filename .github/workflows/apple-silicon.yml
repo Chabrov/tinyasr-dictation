@@ -28,6 +28,12 @@ jobs:
         env:
           TINYASR_ROOT: ${{ runner.temp }}/tinyasr
         run: bash scripts/test-permission-guide.sh
+      - name: Проверить режим горячей клавиши
+        env:
+          TINYASR_ROOT: ${{ runner.temp }}/tinyasr
+        run: bash scripts/test-hotkey.sh
+      - name: Проверить словарь замен
+        run: bash scripts/test-replacements.sh
       - name: Проверить расшифровку аудиофайла
         env:
           TINYASR_ROOT: ${{ runner.temp }}/tinyasr
