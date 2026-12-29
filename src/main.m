@@ -433,7 +433,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
     return _state == 2 ? ApplyReplacements(value, _activeRules) : value;
 }
 - (void)setPreview:(NSString *)text {
-    NSString *value = [self displayText:text];
+    NSString *value = text ?: @"";
     NSFont *font = [NSFont systemFontOfSize:15];
     NSDictionary *attrs = @{NSFontAttributeName:font, NSForegroundColorAttributeName:NSColor.whiteColor};
     [_preview.textStorage setAttributedString:[[NSAttributedString alloc] initWithString:value attributes:attrs]];
@@ -856,7 +856,7 @@ static OSStatus hotkeyHandler(EventHandlerCallRef next, EventRef event, void *da
                 if (self->_state == 2 && self->_generation == g && snapshot.length &&
                     ![snapshot isEqualToString:self->_lastRawPreview]) {
                     self->_lastRawPreview = snapshot;
-                    [self setPreview:snapshot];
+                    [self setPreview:[self displayText:snapshot]];
                 }
             });
         }
