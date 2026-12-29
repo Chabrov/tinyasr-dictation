@@ -84,7 +84,7 @@ if [[ -n "$SIGN_ID" ]]; then
   codesign --force --options runtime --entitlements "$HERE/resources/Entitlements.plist" --timestamp --sign "$SIGN_ID" "$APP"
 else
   codesign --force --options runtime --entitlements "$HERE/resources/Entitlements.plist" --sign - "$APP"
-  echo "Временная подпись ad-hoc. Образ предназначен для тестирования."
+  echo "Временная подпись ad-hoc. Для первого запуска может потребоваться разрешение в настройках macOS."
 fi
 codesign --verify --strict --verbose=2 "$APP"
 
